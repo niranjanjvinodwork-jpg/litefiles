@@ -271,9 +271,22 @@ pub struct App {
     pub viewport_rows: usize,
 }
 
+fn clean_canonical(path: &Path) -> PathBuf {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    canon
+}
+
 impl App {
     pub fn new(start_path: PathBuf) -> Self {
-        let abs = fs::canonicalize(&start_path).unwrap_or(start_path);
+        let abs = clean_canonical(&start_path);
         let worker = FsWorker::spawn();
         let mut app = Self {
             panes: [PaneState::new(abs.clone()), PaneState::new(abs)],
@@ -339,7 +352,7 @@ impl App {
             self.set_status(format!("Not a directory: {}", target.display()), true);
             return;
         }
-        let canon = fs::canonicalize(&target).unwrap_or(target);
+        let canon = clean_canonical(&target);
         let tab = self.active_tab_mut();
         tab.path = canon;
         tab.selected = 0;

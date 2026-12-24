@@ -38,6 +38,27 @@ cargo build --release
 ./target/release/litefiles --bench-list /path/to/folder
 ```
 
+## `Win+A` Global Shortcut (Windows)
+
+Built-in zero-dependency global hotkey daemon (uses Win32 `RegisterHotKey` directly):
+
+```powershell
+# Run in foreground to test
+.\litefiles-windows-x86_64.exe --hotkey
+
+# Install to Windows Startup so it runs silently on login
+.\litefiles-windows-x86_64.exe --install-hotkey
+
+# Remove from Windows Startup
+.\litefiles-windows-x86_64.exe --uninstall-hotkey
+```
+
+> **Note:** Windows 11 reserves `Win+A` for **Quick Settings** by default. If Windows blocks `RegisterHotKey`, you can override `Win+A` cleanly with [AutoHotkey v2](https://www.autohotkey.com/):
+> ```ahk
+> #a::Run 'wt.exe -- "C:\path\to\litefiles-windows-x86_64.exe"'
+> ```
+> Or remap `Win+A` to run `litefiles` using Microsoft **PowerToys Keyboard Manager**.
+
 ## Keybindings
 
 | Action | Key |

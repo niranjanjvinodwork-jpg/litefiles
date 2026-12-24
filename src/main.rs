@@ -1,6 +1,7 @@
 mod app;
 mod format;
 mod fs_worker;
+mod hotkey_win;
 mod sort;
 mod ui;
 
@@ -29,6 +30,30 @@ fn main() -> io::Result<()> {
         println!("litefiles — ultra-lightweight Rust file manager inspired by RustyFiles");
         println!("Usage: litefiles [path]");
         println!("       litefiles --bench-list <dir>   Benchmark listing + natural sort");
+        println!("       litefiles --hotkey             Run Win+A global hotkey listener (Windows)");
+        println!("       litefiles --install-hotkey     Auto-start Win+A listener on login (Windows)");
+        println!("       litefiles --uninstall-hotkey   Remove Win+A Startup entry (Windows)");
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--hotkey") {
+        return hotkey_win::run_hotkey_daemon(false);
+    }
+    if args.iter().any(|a| a == "--hotkey-silent") {
+        return hotkey_win::run_hotkey_daemon(true);
+    }
+    if args.iter().any(|a| a == "--install-hotkey") {
+        let path = hotkey_win::install_startup_hotkey()?;
+        println!("Installed Win+A hotkey startup script: {}", path.display());
+        println!("Tip: Run `litefiles --hotkey-silent` now (or sign out/in) to activate.");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--uninstall-hotkey") {
+        if hotkey_win::uninstall_startup_hotkey()? {
+            println!("Removed Win+A hotkey startup script.");
+        } else {
+            println!("No Win+A hotkey startup script found.");
+        }
         return Ok(());
     }
 

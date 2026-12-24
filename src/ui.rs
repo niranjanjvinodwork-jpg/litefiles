@@ -173,9 +173,9 @@ fn render_pane(frame: &mut Frame, app: &mut App, pane_idx: usize, area: Rect) {
     // Header row
     let size_col = 10usize;
     let date_col = 16usize;
-    let show_meta = inner.width as usize > size_col + date_col + 14;
+    let show_meta = inner.width as usize > size_col + date_col + 16;
     let name_width = if show_meta {
-        inner.width as usize - size_col - date_col - 5
+        inner.width as usize - size_col - date_col - 7
     } else {
         inner.width.saturating_sub(4) as usize
     };
