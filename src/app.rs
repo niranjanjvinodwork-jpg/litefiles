@@ -746,13 +746,24 @@ impl App {
                         self.preview.loading = false;
                     }
                 } else {
-                    let generation = self.worker.request_preview(path, 64 * 1024);
+                    let generation = self.worker.request_preview(path.clone(), 64 * 1024);
                     self.preview.loading = true;
                     self.preview.last_gen = generation;
                 }
             }
+            let has_rendered_pdf = self.preview.data.as_ref().map_or(false, |d| {
+                d.path == path
+                    && matches!(
+                        &d.kind,
+                        crate::fs_worker::PreviewKind::Pdf { thumb: Some(_), .. }
+                    )
+            });
             // Only spawn PowerShell PDF renderer when Quick Look is actually open (never on passive folder browsing).
-            if self.quicklook_open && is_pdf && !same_pdf {
+            if self.quicklook_open
+                && is_pdf
+                && !self.preview.pdf_loading
+                && (!same_pdf || (!has_rendered_pdf && self.preview.pdf_error.is_none()))
+            {
                 self.request_pdf_page(0);
             }
         } else {
@@ -805,6 +816,21 @@ impl App {
                 WorkerResponse::PreviewLoaded { generation, data } => {
                     if self.preview.last_gen == generation {
                         self.preview.loading = false;
+                        // Never overwrite an already-rendered PDF page with an empty PDF header placeholder.
+                        let incoming_is_empty_pdf = matches!(
+                            &data.kind,
+                            crate::fs_worker::PreviewKind::Pdf { thumb: None, .. }
+                        );
+                        let already_have_rendered_pdf = self.preview.data.as_ref().map_or(false, |d| {
+                            d.path == data.path
+                                && matches!(
+                                    &d.kind,
+                                    crate::fs_worker::PreviewKind::Pdf { thumb: Some(_), .. }
+                                )
+                        });
+                        if incoming_is_empty_pdf && already_have_rendered_pdf {
+                            continue;
+                        }
                         let cacheable = !matches!(
                             &data.kind,
                             crate::fs_worker::PreviewKind::Error(_)
@@ -888,6 +914,7 @@ impl App {
                 WorkerResponse::PdfPageFailed { generation, path: _, reason } => {
                     if self.preview.pdf_last_gen == generation {
                         self.preview.pdf_loading = false;
+                        self.preview.pdf_last_path = None;
                         self.preview.pdf_error = Some(reason);
                     }
                 }

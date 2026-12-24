@@ -402,7 +402,7 @@ try {
     Function Await($WinRtTask, $ResultType) {
         $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
         $netTask = $asTask.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(12000)) { throw 'PDF operation timed out (12s)' }
+        if (-not $netTask.Wait(20000)) { throw 'PDF operation timed out (20s)' }
         $netTask.Result
     }
     $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -410,7 +410,7 @@ try {
     })[0]
     Function AwaitAction($WinRtTask) {
         $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(12000)) { throw 'PDF render timed out (12s)' }
+        if (-not $netTask.Wait(20000)) { throw 'PDF render timed out (20s)' }
     }
 
     $pdfPath = $env:LF_PDF_PATH

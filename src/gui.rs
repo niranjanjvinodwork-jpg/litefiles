@@ -1885,7 +1885,9 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let Some(data) = &app.preview.data else {
-        app.quicklook_open = false;
+        if !app.preview.loading && !app.preview.pdf_loading {
+            app.quicklook_open = false;
+        }
         return;
     };
     let name = data
@@ -1993,7 +1995,7 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                 let body_h = (win_h - header_used).max(200.0);
                 let data_path = data.path.clone();
 
-                if let PreviewKind::Pdf { version, approx_pages, thumb } = &data.kind {
+                if let PreviewKind::Pdf { version: _, approx_pages: _, thumb } = &data.kind {
                     let strip_w = if pdf_total > 1 { 108.0 } else { 0.0 };
                     let canvas_w = (win_w - strip_w - 18.0).max(220.0);
 
@@ -2096,12 +2098,9 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                                                 req_pdf_page = Some(pdf_page);
                                             }
                                         } else {
-                                            ui.add_space(40.0);
-                                            ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).size(14.0).color(TEXT_PRIMARY));
-                                            ui.add_space(6.0);
-                                            if ui.button("Render PDF pages").clicked() {
-                                                req_pdf_page = Some(0);
-                                            }
+                                            req_pdf_page = Some(0);
+                                            ui.add_space(60.0);
+                                            ui.label(RichText::new("Rendering PDF page…").size(14.0).color(ACCENT));
                                         }
                                     });
                             },
