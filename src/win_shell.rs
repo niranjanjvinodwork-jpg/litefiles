@@ -297,8 +297,18 @@ mod imp {
         results
     }
 
+    /// Simple FNV-1a 64-bit hash for stable, collision-resistant temp cache filenames.
+    fn hash_path(path: &Path) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     /// Render a single exact page of any PDF using Windows 11's built-in WinRT
-    /// `Windows.Data.Pdf.PdfDocument` API (zero external DLLs/crates).
+    /// `Windows.Data.Pdf.PdfDocument` API with session temp caching and 2-page prefetch.
     /// Returns `(total_pages, width, height, rgba_bytes)`.
     pub fn render_pdf_page(
         path: &Path,
@@ -308,11 +318,23 @@ mod imp {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let out_path = std::env::temp_dir().join(format!(
-            "litefiles_pdf_{}_{}.png",
-            std::process::id(),
-            page_index
-        ));
+        let cache_dir = std::env::temp_dir().join("litefiles_pdf_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let key = hash_path(path);
+        let meta_file = cache_dir.join(format!("{key}.pages"));
+        let page_file = cache_dir.join(format!("{key}_p{page_index}.png"));
+
+        // Instant cache hit (< 5 ms)!
+        if page_file.is_file() && meta_file.is_file() {
+            if let Ok(total_str) = std::fs::read_to_string(&meta_file) {
+                if let Ok(total_pages) = total_str.trim().parse::<usize>() {
+                    if let Ok(img) = image::open(&page_file) {
+                        let rgba = img.to_rgba8();
+                        return Some((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()));
+                    }
+                }
+            }
+        }
 
         let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -340,31 +362,34 @@ Function AwaitAction($WinRtTask) {
 }
 
 $pdfPath = $env:LF_PDF_PATH
-$outPath = $env:LF_PDF_OUT
-$pageIdx = [int]$env:LF_PDF_PAGE
+$cacheDir = $env:LF_PDF_CACHE
+$key = $env:LF_PDF_KEY
+$startIdx = [int]$env:LF_PDF_PAGE
 $maxW = [uint32]$env:LF_PDF_WIDTH
 
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
 $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
 $count = [int]$doc.PageCount
-if ($pageIdx -ge $count) { $pageIdx = [Math]::Max(0, $count - 1) }
+if ($startIdx -ge $count) { $startIdx = [Math]::Max(0, $count - 1) }
 
-$page = $doc.GetPage([uint32]$pageIdx)
-$opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-if ($page.Size.Width -gt 0 -and $page.Size.Width -gt $maxW) {
-    $opts.DestinationWidth = $maxW
-} elseif ($maxW -gt 0) {
-    $opts.DestinationWidth = $maxW
-}
+$folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($cacheDir)) ([Windows.Storage.StorageFolder])
+$endIdx = [Math]::Min($count - 1, $startIdx + 2)
 
-$outFile = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync([System.IO.Path]::GetDirectoryName($outPath))) ([Windows.Storage.StorageFolder])
-$target = Await ($outFile.CreateFileAsync([System.IO.Path]::GetFileName($outPath), [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
-$stream = Await ($target.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
-try {
-    AwaitAction ($page.RenderToStreamAsync($stream, $opts))
-} finally {
-    $stream.Dispose()
-    $page.Dispose()
+for ($i = $startIdx; $i -le $endIdx; $i++) {
+    $fname = "${key}_p${i}.png"
+    $full = [System.IO.Path]::Combine($cacheDir, $fname)
+    if (Test-Path -LiteralPath $full) { continue }
+    $page = $doc.GetPage([uint32]$i)
+    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
+    $target = Await ($folder.CreateFileAsync($fname, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+    $stream = Await ($target.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+    try {
+        AwaitAction ($page.RenderToStreamAsync($stream, $opts))
+    } finally {
+        $stream.Dispose()
+        $page.Dispose()
+    }
 }
 Write-Output "PAGES=$count"
 "#;
@@ -379,7 +404,8 @@ Write-Output "PAGES=$count"
                 script,
             ])
             .env("LF_PDF_PATH", path)
-            .env("LF_PDF_OUT", &out_path)
+            .env("LF_PDF_CACHE", &cache_dir)
+            .env("LF_PDF_KEY", key.to_string())
             .env("LF_PDF_PAGE", page_index.to_string())
             .env("LF_PDF_WIDTH", max_width.to_string())
             .creation_flags(CREATE_NO_WINDOW)
@@ -387,7 +413,6 @@ Write-Output "PAGES=$count"
             .ok()?;
 
         if !out.status.success() {
-            let _ = std::fs::remove_file(&out_path);
             return None;
         }
 
@@ -396,13 +421,11 @@ Write-Output "PAGES=$count"
             .lines()
             .find_map(|l| l.strip_prefix("PAGES="))
             .and_then(|s| s.trim().parse::<usize>().ok())?;
+        let _ = std::fs::write(&meta_file, total_pages.to_string());
 
-        let img = image::open(&out_path).ok()?;
-        let _ = std::fs::remove_file(&out_path);
+        let img = image::open(&page_file).ok()?;
         let rgba = img.to_rgba8();
-        let w = rgba.width() as usize;
-        let h = rgba.height() as usize;
-        Some((total_pages, w, h, rgba.into_raw()))
+        Some((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
     }
 }
 

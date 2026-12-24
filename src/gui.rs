@@ -173,7 +173,7 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
             }
             return;
         }
-        // Inside Quick Look: Left/Right flip PDF pages cleanly
+        // Inside Quick Look: Left/Right flip PDF pages, Up/Down browse files live!
         if app.quicklook_open && !text_focused {
             if app.preview.pdf_total_pages > 1 {
                 if i.key_pressed(Key::ArrowRight) && app.preview.pdf_page + 1 < app.preview.pdf_total_pages {
@@ -186,6 +186,26 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
                     app.request_pdf_page(prev);
                     return;
                 }
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                app.active_tab_mut().move_selection(1);
+                app.request_preview_if_enabled();
+                if let Some(e) = app.active_tab().selected_entry() {
+                    if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
+                        app.request_pdf_page(0);
+                    }
+                }
+                return;
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                app.active_tab_mut().move_selection(-1);
+                app.request_preview_if_enabled();
+                if let Some(e) = app.active_tab().selected_entry() {
+                    if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
+                        app.request_pdf_page(0);
+                    }
+                }
+                return;
             }
             if i.key_pressed(Key::Space) {
                 app.toggle_quicklook();
@@ -850,30 +870,23 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
 
             match app.view_mode {
                 ViewMode::Details => {
-                    // Column headers
+                    // Column headers (pixel-aligned with rows)
                     let avail_w = ui.available_width();
                     let date_w = 132.0;
                     let type_w = 88.0;
                     let size_w = 78.0;
-                    let name_w = (avail_w - date_w - type_w - size_w - 28.0).max(120.0);
+                    let name_w = (avail_w - date_w - type_w - size_w - 40.0).max(120.0);
 
-                    ui.horizontal(|ui| {
-                        ui.add_space(28.0);
-                        ui.allocate_ui(Vec2::new(name_w, 18.0), |ui| {
-                            ui.label(RichText::new("Name").size(11.5).strong().color(TEXT_MUTED));
-                        });
-                        ui.allocate_ui(Vec2::new(date_w, 18.0), |ui| {
-                            ui.label(RichText::new("Date modified").size(11.5).strong().color(TEXT_MUTED));
-                        });
-                        ui.allocate_ui(Vec2::new(type_w, 18.0), |ui| {
-                            ui.label(RichText::new("Type").size(11.5).strong().color(TEXT_MUTED));
-                        });
-                        ui.allocate_ui(Vec2::new(size_w, 18.0), |ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("Size").size(11.5).strong().color(TEXT_MUTED));
-                            });
-                        });
-                    });
+                    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 22.0), Sense::hover());
+                    let hp = ui.painter();
+                    let hfont = FontId::proportional(11.5);
+                    let mut hx = hdr_rect.left() + 30.0;
+                    hp.text(Pos2::new(hx, hdr_rect.center().y), Align2::LEFT_CENTER, "Name", hfont.clone(), TEXT_MUTED);
+                    hx += name_w + 6.0;
+                    hp.text(Pos2::new(hx, hdr_rect.center().y), Align2::LEFT_CENTER, "Date modified", hfont.clone(), TEXT_MUTED);
+                    hx += date_w + 6.0;
+                    hp.text(Pos2::new(hx, hdr_rect.center().y), Align2::LEFT_CENTER, "Type", hfont.clone(), TEXT_MUTED);
+                    hp.text(Pos2::new(hdr_rect.right() - 8.0, hdr_rect.center().y), Align2::RIGHT_CENTER, "Size", hfont, TEXT_MUTED);
                     ui.separator();
 
                     let row_h = 26.0;
@@ -1113,36 +1126,86 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
 }
 
 fn draw_entry_icon(painter: &Painter, rect: Rect, entry: &DirEntryItem) {
+    let alpha = if entry.is_hidden { 0.55 } else { 1.0 };
     if entry.is_dir {
-        let color = if entry.is_hidden { FOLDER_GOLD.linear_multiply(0.55) } else { FOLDER_GOLD };
+        let back = Color32::from_rgb(217, 155, 42).linear_multiply(alpha);
+        let front = FOLDER_GOLD.linear_multiply(alpha);
+        let sheen = Color32::from_rgb(254, 232, 160).linear_multiply(0.55 * alpha);
         let tab = Rect::from_min_max(
             rect.min,
-            Pos2::new(rect.left() + rect.width() * 0.45, rect.top() + rect.height() * 0.35),
+            Pos2::new(rect.left() + rect.width() * 0.48, rect.top() + rect.height() * 0.42),
         );
-        let body = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + rect.height() * 0.2),
+        let back_body = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + rect.height() * 0.16),
             rect.max,
         );
-        painter.rect_filled(tab, CornerRadius::same(2), color);
-        painter.rect_filled(body, CornerRadius::same(2), color);
+        let front_body = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + rect.height() * 0.30),
+            rect.max,
+        );
+        painter.rect_filled(tab, CornerRadius::same(2), back);
+        painter.rect_filled(back_body, CornerRadius::same(2), back);
+        painter.rect_filled(front_body, CornerRadius::same(2), front);
+        painter.line_segment(
+            [
+                Pos2::new(front_body.left() + 1.5, front_body.top() + 0.8),
+                Pos2::new(front_body.right() - 1.5, front_body.top() + 0.8),
+            ],
+            Stroke::new(1.0_f32, sheen),
+        );
         return;
     }
 
-    let color = if entry.is_symlink {
-        LINK_PURPLE
+    let ext = entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (badge, color) = if entry.is_symlink {
+        ("L", LINK_PURPLE)
     } else {
-        match entry.path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("rs" | "py" | "js" | "ts" | "c" | "cpp" | "go" | "json" | "toml" | "yaml" | "html" | "css") => CODE_BLUE,
-            Some("txt" | "md" | "doc" | "docx" | "pdf" | "csv" | "xlsx") => DOC_GREEN,
-            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "mp4" | "mkv" | "mp3" | "wav" | "zip" | "7z" | "rar") => MEDIA_CORAL,
-            _ => TEXT_MUTED,
+        match ext.as_str() {
+            "pdf" => ("P", Color32::from_rgb(239, 68, 68)),
+            "doc" | "docx" => ("W", Color32::from_rgb(59, 130, 246)),
+            "xls" | "xlsx" | "csv" => ("X", Color32::from_rgb(34, 197, 94)),
+            "ppt" | "pptx" => ("S", Color32::from_rgb(249, 115, 22)),
+            "exe" | "msi" | "bat" | "cmd" | "ps1" => ("E", Color32::from_rgb(56, 189, 248)),
+            "zip" | "7z" | "rar" | "tar" | "gz" | "zst" => ("Z", Color32::from_rgb(234, 179, 8)),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" => ("I", Color32::from_rgb(20, 184, 166)),
+            "mp4" | "mkv" | "mov" | "avi" | "webm" => ("V", Color32::from_rgb(168, 85, 247)),
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" => ("A", Color32::from_rgb(236, 72, 153)),
+            "rs" | "py" | "js" | "ts" | "c" | "cpp" | "go" | "java" | "json" | "toml" | "yaml" | "html" | "css" => ("C", CODE_BLUE),
+            "txt" | "md" | "log" | "rtf" => ("T", Color32::from_rgb(148, 163, 184)),
+            _ => ("", TEXT_MUTED),
         }
     };
+
     let doc = Rect::from_min_max(
-        Pos2::new(rect.left() + rect.width() * 0.12, rect.top()),
-        Pos2::new(rect.right() - rect.width() * 0.12, rect.bottom()),
+        Pos2::new(rect.left() + rect.width() * 0.06, rect.top() - 0.5),
+        Pos2::new(rect.right() - rect.width() * 0.06, rect.bottom() + 0.5),
     );
-    painter.rect_filled(doc, CornerRadius::same(2), color.linear_multiply(0.85));
+    let body_col = Color32::from_rgb(44, 48, 58).linear_multiply(alpha);
+    painter.rect_filled(doc, CornerRadius::same(2), body_col);
+    painter.rect_stroke(doc, CornerRadius::same(2), Stroke::new(1.1_f32, color.linear_multiply(alpha)), StrokeKind::Inside);
+
+    // Top color accent strip for instant visual recognition
+    let strip = Rect::from_min_max(
+        Pos2::new(doc.left(), doc.top()),
+        Pos2::new(doc.right(), doc.top() + 3.0),
+    );
+    painter.rect_filled(strip, CornerRadius::same(1), color.linear_multiply(alpha));
+
+    if !badge.is_empty() && doc.height() >= 12.0 {
+        painter.text(
+            Pos2::new(doc.center().x, doc.center().y + 1.5),
+            Align2::CENTER_CENTER,
+            badge,
+            FontId::proportional((doc.height() * 0.55).clamp(7.5, 13.0)),
+            color.linear_multiply(alpha),
+        );
+    }
 }
 
 fn render_preview(app: &mut App, ui: &mut egui::Ui) {
