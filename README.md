@@ -26,7 +26,7 @@ Measured on Linux x86_64 (release build, stripped):
 
 ## Download / Build
 
-Prebuilt binaries for **Windows**, **Linux**, and **macOS** are built automatically in the **Actions** tab on every push (and attached to **Releases** when a `v*` tag is pushed).
+Prebuilt **Windows 11** (`litefiles-windows-x86_64.exe`) binaries are built automatically in the **Actions** tab on every push (and attached to **Releases** when a `v*` tag is pushed).
 
 To build from source:
 

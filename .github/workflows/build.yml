@@ -1,4 +1,4 @@
-name: Build & Test
+name: Build Windows 11
 
 on:
   push:
@@ -8,68 +8,39 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
 jobs:
-  test:
-    name: Test (Linux)
-    runs-on: ubuntu-latest
+  windows:
+    name: Test & Build (Windows 11)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
-
-  build:
-    name: Build (${{ matrix.os }})
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact_name: litefiles-linux-x86_64
-            binary_path: target/release/litefiles
-            upload_name: litefiles-linux-x86_64
-          - os: windows-latest
-            artifact_name: litefiles-windows-x86_64
-            binary_path: target/release/litefiles.exe
-            upload_name: litefiles-windows-x86_64.exe
-          - os: macos-latest
-            artifact_name: litefiles-macos-arm64
-            binary_path: target/release/litefiles
-            upload_name: litefiles-macos-arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
       - name: Prepare binary
         shell: bash
         run: |
           mkdir -p dist
-          cp "${{ matrix.binary_path }}" "dist/${{ matrix.upload_name }}"
-      - name: Upload artifact
+          cp target/release/litefiles.exe dist/litefiles-windows-x86_64.exe
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: dist/${{ matrix.upload_name }}
+          name: litefiles-windows-x86_64
+          path: dist/litefiles-windows-x86_64.exe
           retention-days: 30
-
-  release:
-    name: Publish Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
+      - name: Publish Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
+          files: dist/litefiles-windows-x86_64.exe
           generate_release_notes: true
