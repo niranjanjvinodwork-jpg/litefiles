@@ -418,10 +418,78 @@ while ($true) {
             $key = $parts[3]
             $startIdx = [int]$parts[4]
             $maxW = [uint32]$parts[5]
-            if ($pdfPath -ne $lastPdfPath -or $null -eq $lastPdfDoc) {
-                $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+            $inExt = [System.IO.Path]::GetExtension($pdfPath).ToLowerInvariant()
+            $actualPdf = $pdfPath
+            if ($inExt -in @('.pptx', '.ppt', '.xlsx', '.xlsm', '.xls', '.docx', '.doc')) {
+                $convPdf = [System.IO.Path]::Combine($cDir, "${key}_office.pdf")
+                if (-not (Test-Path -LiteralPath $convPdf)) {
+                    $converted = $false
+                    if ($inExt -in @('.pptx', '.ppt')) {
+                        $app = $null; $pres = $null
+                        try {
+                            $app = New-Object -ComObject PowerPoint.Application
+                            $pres = $app.Presentations.Open($pdfPath, -1, 0, 0)
+                            $pres.SaveAs($convPdf, 32)
+                            $converted = (Test-Path -LiteralPath $convPdf)
+                        } catch { } finally {
+                            if ($null -ne $pres) { try { $pres.Close() } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) | Out-Null } catch { } }
+                            if ($null -ne $app) { try { $app.Quit() } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) | Out-Null } catch { } }
+                        }
+                    } elseif ($inExt -in @('.xlsx', '.xlsm', '.xls')) {
+                        $app = $null; $wb = $null
+                        try {
+                            $app = New-Object -ComObject Excel.Application
+                            $app.Visible = $false
+                            $app.DisplayAlerts = $false
+                            $wb = $app.Workbooks.Open($pdfPath, 0, $true)
+                            $wb.ExportAsFixedFormat(0, $convPdf)
+                            $converted = (Test-Path -LiteralPath $convPdf)
+                        } catch { } finally {
+                            if ($null -ne $wb) { try { $wb.Close($false) } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) | Out-Null } catch { } }
+                            if ($null -ne $app) { try { $app.Quit() } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) | Out-Null } catch { } }
+                        }
+                    } elseif ($inExt -in @('.docx', '.doc')) {
+                        $app = $null; $wdoc = $null
+                        try {
+                            $app = New-Object -ComObject Word.Application
+                            $app.Visible = $false
+                            $app.DisplayAlerts = 0
+                            $wdoc = $app.Documents.Open($pdfPath, $false, $true)
+                            $wdoc.SaveAs([ref]$convPdf, [ref]17)
+                            $converted = (Test-Path -LiteralPath $convPdf)
+                        } catch { } finally {
+                            if ($null -ne $wdoc) { try { $wdoc.Close($false) } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wdoc) | Out-Null } catch { } }
+                            if ($null -ne $app) { try { $app.Quit() } catch { }; try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) | Out-Null } catch { } }
+                        }
+                    }
+                    if (-not $converted) {
+                        $sofficeCandidates = @(
+                            'C:\Program Files\LibreOffice\program\soffice.exe',
+                            'C:\Program Files (x86)\LibreOffice\program\soffice.exe'
+                        )
+                        $soffice = $sofficeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+                        if ($soffice) {
+                            $tmpOut = [System.IO.Path]::Combine($cDir, "${key}_lo")
+                            if (-not (Test-Path -LiteralPath $tmpOut)) { New-Item -ItemType Directory -Path $tmpOut -Force | Out-Null }
+                            $proc = Start-Process -FilePath $soffice -ArgumentList @('--headless', '--convert-to', 'pdf', '--outdir', $tmpOut, $pdfPath) -WindowStyle Hidden -PassThru -Wait
+                            $genPdf = Get-ChildItem -LiteralPath $tmpOut -Filter '*.pdf' | Select-Object -First 1
+                            if ($null -ne $genPdf) {
+                                Move-Item -LiteralPath $genPdf.FullName -Destination $convPdf -Force
+                                $converted = (Test-Path -LiteralPath $convPdf)
+                            }
+                            Remove-Item -LiteralPath $tmpOut -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    if (-not $converted) {
+                        throw 'Full slide/sheet preview requires Microsoft Office or LibreOffice installed.'
+                    }
+                }
+                $actualPdf = $convPdf
+            }
+            if ($actualPdf -ne $lastPdfPath -or $null -eq $lastPdfDoc) {
+                $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($actualPdf)) ([Windows.Storage.StorageFile])
                 $lastPdfDoc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-                $lastPdfPath = $pdfPath
+                $lastPdfPath = $actualPdf
             }
             $count = [int]$lastPdfDoc.PageCount
             if ($count -le 0) { throw 'PDF has no pages' }

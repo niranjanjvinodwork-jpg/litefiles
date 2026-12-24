@@ -2038,6 +2038,17 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                 });
 
                 let is_pdf_bar = matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0;
+                if !is_pdf_bar && pdf_loading {
+                    ui.label(
+                        RichText::new("Rendering full slide / page preview…")
+                            .size(11.5)
+                            .color(ACCENT),
+                    );
+                } else if !is_pdf_bar {
+                    if let Some(err) = &pdf_error {
+                        ui.label(RichText::new(err).size(11.0).color(FOLDER_GOLD));
+                    }
+                }
                 if is_pdf_bar {
                     ui.separator();
                     ui.horizontal(|ui| {

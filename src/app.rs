@@ -718,10 +718,15 @@ impl App {
         }
         if let Some(entry) = self.active_tab().selected_entry() {
             let path = entry.path.clone();
-            let is_pdf = path
+            let is_paged = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|s| s.eq_ignore_ascii_case("pdf"))
+                .map(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "pdf" | "pptx" | "ppt" | "xlsx" | "xlsm" | "xls" | "docx" | "doc"
+                    )
+                })
                 .unwrap_or(false);
             let same_pdf = self.preview.pdf_last_path.as_ref() == Some(&path);
             let already_loaded = !self.preview.loading
@@ -758,9 +763,9 @@ impl App {
                         crate::fs_worker::PreviewKind::Pdf { thumb: Some(_), .. }
                     )
             });
-            // Only spawn PowerShell PDF renderer when Quick Look is actually open (never on passive folder browsing).
+            // Only spawn daemon PDF/Office renderer when Quick Look is actually open (never on passive folder browsing).
             if self.quicklook_open
-                && is_pdf
+                && is_paged
                 && !self.preview.pdf_loading
                 && (!same_pdf || (!has_rendered_pdf && self.preview.pdf_error.is_none()))
             {
@@ -816,11 +821,7 @@ impl App {
                 WorkerResponse::PreviewLoaded { generation, data } => {
                     if self.preview.last_gen == generation {
                         self.preview.loading = false;
-                        // Never overwrite an already-rendered PDF page with an empty PDF header placeholder.
-                        let incoming_is_empty_pdf = matches!(
-                            &data.kind,
-                            crate::fs_worker::PreviewKind::Pdf { thumb: None, .. }
-                        );
+                        // Never overwrite an already-rendered PDF/Office visual page with an empty placeholder or text fallback.
                         let already_have_rendered_pdf = self.preview.data.as_ref().map_or(false, |d| {
                             d.path == data.path
                                 && matches!(
@@ -828,7 +829,7 @@ impl App {
                                     crate::fs_worker::PreviewKind::Pdf { thumb: Some(_), .. }
                                 )
                         });
-                        if incoming_is_empty_pdf && already_have_rendered_pdf {
+                        if already_have_rendered_pdf {
                             continue;
                         }
                         let cacheable = !matches!(
