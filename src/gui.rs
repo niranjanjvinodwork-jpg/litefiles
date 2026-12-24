@@ -163,13 +163,40 @@ impl eframe::App for App {
         }
         render_drag_overlay(self, ctx);
 
+        // Hand off drag to native Windows OLE DoDragDrop (CF_HDROP) when leaving the window
+        // so files can be dropped onto NotchRS, Explorer, Desktop, browsers, etc.
+        if let Some(src) = self.dragging.clone() {
+            let (primary_down, hover_pos, screen_rect) = ctx.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.hover_pos(),
+                    i.screen_rect(),
+                )
+            });
+            let left_window = primary_down
+                && match hover_pos {
+                    None => true,
+                    Some(p) => !screen_rect.shrink(2.0).contains(p),
+                };
+            if left_window {
+                self.dragging = None;
+                let moved = crate::win_drag::start_drag_file(&src);
+                if moved {
+                    self.reload_active();
+                }
+            }
+        }
+
         // Clear internal drag once pointer is released (after drop targets ran)
         if self.dragging.is_some() && ctx.input(|i| i.pointer.any_released()) {
             self.dragging = None;
         }
 
-        // Adaptive repaint: 0% idle CPU unless worker/toast is active
-        if self.is_busy() {
+        // Adaptive repaint: 16ms while preview/PDF loads for instant Quick Look,
+        // 100ms for background dir/search scans, 0% CPU when idle.
+        if self.preview.loading || self.preview.pdf_loading {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if dirty || self.dragging.is_some() {
             ctx.request_repaint();
@@ -1872,9 +1899,11 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let mut open_path: Option<PathBuf> = None;
     let mut req_pdf_page: Option<usize> = None;
+    let mut nav_delta: isize = 0;
     let pdf_page = app.preview.pdf_page;
     let pdf_total = app.preview.pdf_total_pages;
     let pdf_loading = app.preview.pdf_loading;
+    let preview_loading = app.preview.loading;
 
     let pdf_error = app.preview.pdf_error.clone();
     let title = if matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0 {
@@ -1894,6 +1923,11 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
         if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape) || i.key_pressed(Key::Space)) {
             close = true;
         }
+        if vp_ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            nav_delta = 1;
+        } else if vp_ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            nav_delta = -1;
+        }
         if matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 1 {
             if vp_ctx.input(|i| i.key_pressed(Key::ArrowRight)) && pdf_page + 1 < pdf_total {
                 req_pdf_page = Some(pdf_page + 1);
@@ -1901,6 +1935,9 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             if vp_ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && pdf_page > 0 {
                 req_pdf_page = Some(pdf_page - 1);
             }
+        }
+        if preview_loading || pdf_loading {
+            vp_ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         egui::CentralPanel::default()
@@ -2142,8 +2179,13 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             });
     });
 
-    if let Some(pg) = req_pdf_page {
+    if nav_delta != 0 {
+        app.active_tab_mut().move_selection(nav_delta);
+        app.request_preview_if_enabled();
+        ctx.request_repaint();
+    } else if let Some(pg) = req_pdf_page {
         app.request_pdf_page(pg);
+        ctx.request_repaint();
     }
     if let Some(p) = open_path {
         if let Err(e) = open_with_system(&p) {

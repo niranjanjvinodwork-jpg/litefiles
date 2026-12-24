@@ -7,6 +7,7 @@ mod gui;
 mod hotkey_win;
 mod icon;
 mod sort;
+mod win_drag;
 mod win_shell;
 
 use std::env;

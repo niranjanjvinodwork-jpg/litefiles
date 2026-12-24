@@ -722,6 +722,12 @@ impl App {
                 .map(|s| s.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
             let same_pdf = self.preview.pdf_last_path.as_ref() == Some(&path);
+            let already_loaded = !self.preview.loading
+                && self
+                    .preview
+                    .data
+                    .as_ref()
+                    .map_or(false, |d| d.path == path);
             if !same_pdf {
                 self.preview.pdf_page = 0;
                 self.preview.pdf_total_pages = 0;
@@ -730,9 +736,11 @@ impl App {
                 self.preview.pdf_error = None;
                 self.preview.pdf_last_path = None;
             }
-            let generation = self.worker.request_preview(path, 64 * 1024);
-            self.preview.loading = true;
-            self.preview.last_gen = generation;
+            if !already_loaded {
+                let generation = self.worker.request_preview(path, 64 * 1024);
+                self.preview.loading = true;
+                self.preview.last_gen = generation;
+            }
             // Only spawn PowerShell PDF renderer when Quick Look is actually open (never on passive folder browsing).
             if self.quicklook_open && is_pdf && !same_pdf {
                 self.request_pdf_page(0);
