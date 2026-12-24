@@ -471,78 +471,139 @@ while ($true) {
                             }
                         }
                     }
-                } elseif ($ext -eq '.xlsx' -or $ext -eq '.xlsm') {
+                }
+                function Save-OfficeThumb($cacheDir, $key) {
+                    $te = $zip.Entries | Where-Object { $_.FullName -match '^docProps/thumbnail\.(jpeg|jpg|png)$' } | Select-Object -First 1
+                    if ($null -eq $te) { return '' }
+                    $tExt = [System.IO.Path]::GetExtension($te.FullName).ToLowerInvariant()
+                    $outPath = [System.IO.Path]::Combine($cacheDir, "${key}_officethumb${tExt}")
+                    if (-not (Test-Path -LiteralPath $outPath)) {
+                        $inS = $te.Open()
+                        $outS = [System.IO.File]::Create($outPath)
+                        try { $inS.CopyTo($outS) } finally { $outS.Dispose(); $inS.Dispose() }
+                    }
+                    return $outPath
+                }
+                function ColIndexFromRef($cellRef) {
+                    $letters = $cellRef -replace '\d+', ''
+                    if ($letters.Length -eq 0) { return -1 }
+                    $idx = 0
+                    foreach ($ch in $letters.ToUpperInvariant().ToCharArray()) {
+                        $idx = $idx * 26 + ([int][char]$ch - [int][char]'A' + 1)
+                    }
+                    return ($idx - 1)
+                }
+                $cDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'litefiles_pdf_cache')
+                if (-not (Test-Path -LiteralPath $cDir)) { New-Item -ItemType Directory -Path $cDir -Force | Out-Null }
+                $oKey = if ($parts.Length -ge 3) { $parts[2] } else { [Math]::Abs($p.GetHashCode()) }
+                $thumbPath = Save-OfficeThumb $cDir $oKey
+
+                if ($ext -eq '.xlsx' -or $ext -eq '.xlsm') {
                     $shared = @()
                     $ss = Read-EntryXml 'xl/sharedStrings.xml'
                     if ($null -ne $ss) {
                         $sns = New-Object System.Xml.XmlNamespaceManager($ss.NameTable)
                         $sns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
                         foreach ($si in $ss.SelectNodes('//s:si', $sns)) {
-                            $shared += (($si.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.'#text' }) -join '')
+                            $partsText = @($si.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText })
+                            $shared += ($partsText -join '')
                         }
                     }
-                    $sheetName = 'Sheet1'
+                    $sheetNames = @()
                     $wb = Read-EntryXml 'xl/workbook.xml'
                     if ($null -ne $wb) {
                         $wns = New-Object System.Xml.XmlNamespaceManager($wb.NameTable)
                         $wns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
-                        $first = $wb.SelectSingleNode('//s:sheets/s:sheet[1]', $wns)
-                        if ($null -ne $first -and $first.name) { $sheetName = $first.name }
+                        foreach ($sh in $wb.SelectNodes('//s:sheets/s:sheet', $wns)) {
+                            if ($sh.name) { $sheetNames += ($sh.name -replace "[\r\n\t]+", ' ') }
+                        }
                     }
-                    $sheetEntry = $zip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/sheet*.xml' } | Sort-Object FullName | Select-Object -First 1
-                    if ($null -ne $sheetEntry) {
+                    if ($sheetNames.Count -eq 0) { $sheetNames = @('Sheet1') }
+                    $sheetEntries = @($zip.Entries | Where-Object { $_.FullName -match '^xl/worksheets/sheet\d+\.xml$' } | Sort-Object { [int]($_.Name -replace '\D', '') })
+                    if ($sheetEntries.Count -gt 0) {
+                        $sheetEntry = $sheetEntries[0]
                         $sr = New-Object System.IO.StreamReader($sheetEntry.Open(), [System.Text.Encoding]::UTF8)
                         try { $sxml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
                         $ns = New-Object System.Xml.XmlNamespaceManager($sxml.NameTable)
                         $ns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
                         [Console]::Out.WriteLine('TYPE=EXCEL')
-                        [Console]::Out.WriteLine("SHEET=$sheetName")
-                        $rc = 0
+                        if ($thumbPath) { [Console]::Out.WriteLine("THUMB=$thumbPath") }
+                        [Console]::Out.WriteLine("SHEETS=$($sheetNames -join "`t")")
+                        $parsedRows = @()
+                        $maxCol = 0
                         foreach ($row in $sxml.SelectNodes('//s:sheetData/s:row', $ns)) {
-                            $cells = @()
+                            $rowMap = @{}
+                            $fallbackCol = 0
+                            $rowHasData = $false
                             foreach ($c in $row.SelectNodes('s:c', $ns)) {
-                                if ($cells.Count -ge 14) { break }
+                                $colIdx = ColIndexFromRef ($c.GetAttribute('r'))
+                                if ($colIdx -lt 0) { $colIdx = $fallbackCol }
+                                $fallbackCol = $colIdx + 1
+                                if ($colIdx -ge 16) { continue }
                                 $t = $c.GetAttribute('t')
                                 $val = ''
                                 if ($t -eq 's') {
                                     $v = $c.SelectSingleNode('s:v', $ns)
                                     if ($null -ne $v) {
-                                        $idx = 0
-                                        if ([int]::TryParse($v.InnerText, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
-                                            $val = $shared[$idx]
+                                        $si = 0
+                                        if ([int]::TryParse($v.InnerText, [ref]$si) -and $si -ge 0 -and $si -lt $shared.Count) {
+                                            $val = $shared[$si]
                                         }
                                     }
+                                } elseif ($t -eq 'b') {
+                                    $v = $c.SelectSingleNode('s:v', $ns)
+                                    if ($null -ne $v) { $val = if ($v.InnerText -eq '1') { 'TRUE' } else { 'FALSE' } }
                                 } elseif ($t -eq 'inlineStr') {
-                                    $val = (($c.SelectNodes('.//s:t', $ns) | ForEach-Object { $_.'#text' }) -join '')
+                                    $val = (@($c.SelectNodes('.//s:t', $ns) | ForEach-Object { $_.InnerText }) -join '')
                                 } else {
                                     $v = $c.SelectSingleNode('s:v', $ns)
                                     if ($null -ne $v) { $val = $v.InnerText }
                                 }
-                                $cells += ($val -replace "[\r\n\t]+", ' ')
+                                $val = ($val -replace "[\r\n\t]+", ' ').Trim()
+                                if ($val.Length -gt 0) {
+                                    $rowMap[$colIdx] = $val
+                                    $rowHasData = $true
+                                    if ($colIdx -gt $maxCol) { $maxCol = $colIdx }
+                                }
                             }
-                            if ($cells.Count -gt 0) {
-                                [Console]::Out.WriteLine(($cells -join "`t"))
-                                $rc++
-                                if ($rc -ge 45) { break }
+                            if ($rowHasData) {
+                                $parsedRows += ,$rowMap
+                                if ($parsedRows.Count -ge 80) { break }
                             }
+                        }
+                        $colCount = [Math]::Min(16, $maxCol + 1)
+                        foreach ($rm in $parsedRows) {
+                            $cells = @()
+                            for ($ci = 0; $ci -lt $colCount; $ci++) {
+                                if ($rm.ContainsKey($ci)) { $cells += $rm[$ci] } else { $cells += '' }
+                            }
+                            [Console]::Out.WriteLine(($cells -join "`t"))
                         }
                     }
                 } elseif ($ext -eq '.pptx') {
-                    $slides = $zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]($_.Name -replace '\D', '') }
+                    $slides = @($zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]($_.Name -replace '\D', '') })
                     [Console]::Out.WriteLine('TYPE=PPT')
+                    if ($thumbPath) { [Console]::Out.WriteLine("THUMB=$thumbPath") }
                     [Console]::Out.WriteLine("SLIDES=$($slides.Count)")
                     $shown = 0
                     foreach ($sl in $slides) {
                         $shown++
-                        if ($shown -gt 10) { break }
+                        if ($shown -gt 30) { break }
                         $sr = New-Object System.IO.StreamReader($sl.Open(), [System.Text.Encoding]::UTF8)
                         try { $xml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
                         $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
                         $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
-                        [Console]::Out.WriteLine("--- Slide $shown ---")
+                        [Console]::Out.WriteLine("--- Slide $shown / $($slides.Count) ---")
+                        $hasText = $false
                         foreach ($p in $xml.SelectNodes('//a:p', $ns)) {
-                            $txt = (($p.SelectNodes('.//a:t', $ns) | ForEach-Object { $_.'#text' }) -join '')
-                            if ($txt.Trim().Length -gt 0) { [Console]::Out.WriteLine($txt) }
+                            $txt = (@($p.SelectNodes('.//a:t', $ns) | ForEach-Object { $_.InnerText }) -join '').Trim()
+                            if ($txt.Length -gt 0) {
+                                [Console]::Out.WriteLine($txt)
+                                $hasText = $true
+                            }
+                        }
+                        if (-not $hasText) {
+                            [Console]::Out.WriteLine('(Visual slide — no text)')
                         }
                     }
                 }
@@ -812,8 +873,8 @@ while ($true) {
             .spawn();
     }
 
-    /// Extract readable text (Word/PowerPoint) or spreadsheet table rows (Excel)
-    /// from `.docx`, `.xlsx`, `.xlsm`, or `.pptx` via the warm persistent PreviewDaemon.
+    /// Extract readable text (Word/PowerPoint) or aligned spreadsheet table rows (Excel),
+    /// plus embedded `docProps/thumbnail.*` cover art via the warm persistent PreviewDaemon.
     pub fn extract_office_preview(path: &Path) -> Option<super::OfficeContent> {
         let ext = path
             .extension()
@@ -824,37 +885,72 @@ while ($true) {
             return None;
         }
         let clean_path = path.to_string_lossy().replace('\t', " ");
-        let lines = daemon_call(&format!("OFFICE\t{clean_path}")).ok()?;
-        let mut iter = lines.into_iter();
+        let key = hash_path(path);
+        let lines = daemon_call(&format!("OFFICE\t{clean_path}\t{key}")).ok()?;
+        let mut iter = lines.into_iter().peekable();
         let kind = iter.next()?;
+
+        let embedded_thumb = if let Some(next) = iter.peek() {
+            if let Some(tpath) = next.strip_prefix("THUMB=").map(|s| s.to_string()) {
+                iter.next();
+                image::open(&tpath).ok().map(|img| {
+                    let resized = img
+                        .resize(420, 420, image::imageops::FilterType::Triangle)
+                        .to_rgba8();
+                    (resized.width() as usize, resized.height() as usize, resized.into_raw())
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         match kind.trim() {
             "TYPE=WORD" => {
                 let text_lines: Vec<String> = iter.collect();
-                if text_lines.is_empty() {
+                if text_lines.is_empty() && embedded_thumb.is_none() {
                     None
                 } else {
                     Some(super::OfficeContent::Document {
                         label: "Word Document (.docx)".to_string(),
                         lines: text_lines,
+                        thumb: embedded_thumb,
                     })
                 }
             }
             "TYPE=EXCEL" => {
-                let sheet = iter
+                let sheets_line = iter
                     .next()
-                    .and_then(|l| l.strip_prefix("SHEET=").map(|s| s.to_string()))
+                    .and_then(|l| l.strip_prefix("SHEETS=").map(|s| s.to_string()))
                     .unwrap_or_else(|| "Sheet1".to_string());
+                let sheet_names: Vec<&str> = sheets_line.split('\t').collect();
+                let first_sheet = sheet_names.first().copied().unwrap_or("Sheet1");
+                let label = if sheet_names.len() > 1 {
+                    format!(
+                        "Excel • {first_sheet} (+{} more sheet{})",
+                        sheet_names.len() - 1,
+                        if sheet_names.len() - 1 == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Excel Spreadsheet • {first_sheet}")
+                };
                 let mut rows: Vec<Vec<String>> = iter
                     .map(|l| l.split('\t').map(|c| c.to_string()).collect())
                     .collect();
                 if rows.is_empty() {
-                    return None;
+                    return embedded_thumb.map(|t| super::OfficeContent::Document {
+                        label,
+                        lines: vec!["(Empty worksheet)".to_string()],
+                        thumb: Some(t),
+                    });
                 }
                 let headers = rows.remove(0);
                 Some(super::OfficeContent::Table {
-                    label: format!("Excel Spreadsheet • {sheet}"),
+                    label,
                     headers,
                     rows,
+                    thumb: embedded_thumb,
                 })
             }
             "TYPE=PPT" => {
@@ -863,12 +959,13 @@ while ($true) {
                     .and_then(|l| l.strip_prefix("SLIDES=").and_then(|s| s.trim().parse::<usize>().ok()))
                     .unwrap_or(0);
                 let text_lines: Vec<String> = iter.collect();
-                if text_lines.is_empty() {
+                if text_lines.is_empty() && embedded_thumb.is_none() {
                     None
                 } else {
                     Some(super::OfficeContent::Document {
                         label: format!("PowerPoint Presentation ({slide_count} slides)"),
                         lines: text_lines,
+                        thumb: embedded_thumb,
                     })
                 }
             }
@@ -882,11 +979,13 @@ pub enum OfficeContent {
     Document {
         label: String,
         lines: Vec<String>,
+        thumb: Option<(usize, usize, Vec<u8>)>,
     },
     Table {
         label: String,
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+        thumb: Option<(usize, usize, Vec<u8>)>,
     },
 }
 

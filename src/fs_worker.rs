@@ -737,20 +737,31 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         ext.as_str(),
         "docx" | "doc" | "xlsx" | "xls" | "xlsm" | "pptx" | "ppt" | "odt" | "ods" | "odp"
     ) {
-        let thumb = crate::win_shell::get_shell_thumbnail(path, 384);
+        let shell_thumb = crate::win_shell::get_shell_thumbnail(path, 384);
         if let Some(office) = crate::win_shell::extract_office_preview(path) {
             let kind = match office {
-                crate::win_shell::OfficeContent::Document { label, lines } => {
-                    PreviewKind::Document { label, lines, thumb }
-                }
-                crate::win_shell::OfficeContent::Table { label, headers, rows } => {
-                    let truncated = rows.len() >= 44;
+                crate::win_shell::OfficeContent::Document {
+                    label,
+                    lines,
+                    thumb: embedded,
+                } => PreviewKind::Document {
+                    label,
+                    lines,
+                    thumb: shell_thumb.or(embedded),
+                },
+                crate::win_shell::OfficeContent::Table {
+                    label,
+                    headers,
+                    rows,
+                    thumb: embedded,
+                } => {
+                    let truncated = rows.len() >= 79;
                     PreviewKind::Table {
                         label,
                         headers,
                         rows,
                         truncated,
-                        thumb,
+                        thumb: shell_thumb.or(embedded),
                     }
                 }
             };
@@ -764,13 +775,13 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                 mode,
             };
         }
-        if let Some((thumb_w, thumb_h, rgba)) = thumb {
-            let label = match ext.as_str() {
-                "docx" | "doc" | "odt" => "Word Document",
-                "xlsx" | "xls" | "xlsm" | "ods" => "Excel Spreadsheet",
-                "pptx" | "ppt" | "odp" => "PowerPoint Presentation",
-                _ => "Office Document",
-            };
+        let label = match ext.as_str() {
+            "docx" | "doc" | "odt" => "Word Document",
+            "xlsx" | "xls" | "xlsm" | "ods" => "Excel Spreadsheet",
+            "pptx" | "ppt" | "odp" => "PowerPoint Presentation",
+            _ => "Office Document",
+        };
+        if let Some((thumb_w, thumb_h, rgba)) = shell_thumb {
             return PreviewData {
                 path: path.to_path_buf(),
                 kind: PreviewKind::ShellPreview {
@@ -787,6 +798,23 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                 mode,
             };
         }
+        return PreviewData {
+            path: path.to_path_buf(),
+            kind: PreviewKind::Document {
+                label: format!("{label} (.{ext})"),
+                lines: vec![
+                    "Preview unavailable for this file (legacy binary, empty, or password-protected)."
+                        .to_string(),
+                    "Press Enter to open it in your default app.".to_string(),
+                ],
+                thumb: None,
+            },
+            is_dir: false,
+            is_symlink,
+            size,
+            modified,
+            mode,
+        };
     }
 
     // 4. ZIP-based archives (zip, jar, apk, epub, cbz)
