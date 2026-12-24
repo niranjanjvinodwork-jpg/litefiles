@@ -351,7 +351,7 @@ mod imp {
         path: &Path,
         page_index: usize,
         max_width: u32,
-    ) -> Option<(usize, usize, usize, Vec<u8>)> {
+    ) -> Result<(usize, usize, usize, Vec<u8>), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -367,7 +367,7 @@ mod imp {
                 if let Ok(total_pages) = total_str.trim().parse::<usize>() {
                     if let Ok(img) = image::open(&page_file) {
                         let rgba = img.to_rgba8();
-                        return Some((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()));
+                        return Ok((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()));
                     }
                 }
             }
@@ -387,7 +387,7 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 Function Await($WinRtTask, $ResultType) {
     $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
     $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
+    if (-not $netTask.Wait(12000)) { throw 'PDF operation timed out (12s)' }
     $netTask.Result
 }
 $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -395,7 +395,7 @@ $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Ob
 })[0]
 Function AwaitAction($WinRtTask) {
     $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
+    if (-not $netTask.Wait(12000)) { throw 'PDF render timed out (12s)' }
 }
 
 $pdfPath = $env:LF_PDF_PATH
@@ -433,9 +433,8 @@ Write-Output "PAGES=$count"
 "#;
 
         let ps1_path = cache_dir.join("render.ps1");
-        if std::fs::write(&ps1_path, script).is_err() {
-            return None;
-        }
+        std::fs::write(&ps1_path, script)
+            .map_err(|e| format!("Failed to write helper script: {e}"))?;
 
         let out = Command::new("powershell.exe")
             .args([
@@ -455,24 +454,28 @@ Write-Output "PAGES=$count"
             .env("LF_PDF_WIDTH", max_width.to_string())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .ok()?;
+            .map_err(|e| format!("Failed to start PDF renderer: {e}"))?;
 
         if !out.status.success() {
+            let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let err_log = cache_dir.join("last_error.txt");
-            let _ = std::fs::write(&err_log, &out.stderr);
-            return None;
+            let _ = std::fs::write(&err_log, &err_text);
+            let short = err_text.lines().next().unwrap_or("PDF rendering failed");
+            return Err(short.to_string());
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let total_pages = stdout
             .lines()
             .find_map(|l| l.strip_prefix("PAGES="))
-            .and_then(|s| s.trim().parse::<usize>().ok())?;
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .ok_or_else(|| "PDF renderer did not return page count".to_string())?;
         let _ = std::fs::write(&meta_file, total_pages.to_string());
 
-        let img = image::open(&page_file).ok()?;
+        let img = image::open(&page_file)
+            .map_err(|e| format!("Failed to decode rendered PDF page: {e}"))?;
         let rgba = img.to_rgba8();
-        Some((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+        Ok((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
     }
 
     /// Return the exact native Windows 11 File Explorer small icon (RGBA) for a file extension or folder.
@@ -626,8 +629,8 @@ pub fn render_pdf_page(
     _path: &std::path::Path,
     _page_index: usize,
     _max_width: u32,
-) -> Option<(usize, usize, usize, Vec<u8>)> {
-    None
+) -> Result<(usize, usize, usize, Vec<u8>), String> {
+    Err("PDF page rendering requires Windows 11.".to_string())
 }
 
 #[cfg(not(windows))]

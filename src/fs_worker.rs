@@ -139,6 +139,11 @@ pub enum WorkerResponse {
         thumb_h: usize,
         rgba: Vec<u8>,
     },
+    PdfPageFailed {
+        generation: u64,
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 pub struct FsWorker {
@@ -292,19 +297,28 @@ impl FsWorker {
                         if pdf_g.load(AtomicOrdering::Relaxed) != generation {
                             continue;
                         }
-                        if let Some((total_pages, thumb_w, thumb_h, rgba)) =
-                            crate::win_shell::render_pdf_page(&path, page_index, max_width)
-                        {
-                            if pdf_g.load(AtomicOrdering::Relaxed) == generation {
-                                let _ = res_tx.send(WorkerResponse::PdfPageLoaded {
-                                    generation,
-                                    path,
-                                    page_index,
-                                    total_pages,
-                                    thumb_w,
-                                    thumb_h,
-                                    rgba,
-                                });
+                        match crate::win_shell::render_pdf_page(&path, page_index, max_width) {
+                            Ok((total_pages, thumb_w, thumb_h, rgba)) => {
+                                if pdf_g.load(AtomicOrdering::Relaxed) == generation {
+                                    let _ = res_tx.send(WorkerResponse::PdfPageLoaded {
+                                        generation,
+                                        path,
+                                        page_index,
+                                        total_pages,
+                                        thumb_w,
+                                        thumb_h,
+                                        rgba,
+                                    });
+                                }
+                            }
+                            Err(reason) => {
+                                if pdf_g.load(AtomicOrdering::Relaxed) == generation {
+                                    let _ = res_tx.send(WorkerResponse::PdfPageFailed {
+                                        generation,
+                                        path,
+                                        reason,
+                                    });
+                                }
                             }
                         }
                     }

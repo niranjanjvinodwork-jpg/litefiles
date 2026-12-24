@@ -196,6 +196,7 @@ pub struct PreviewState {
     pub pdf_page: usize,
     pub pdf_total_pages: usize,
     pub pdf_loading: bool,
+    pub pdf_error: Option<String>,
     pub pdf_texture: Option<(PathBuf, usize, eframe::egui::TextureHandle)>,
 }
 
@@ -711,6 +712,7 @@ impl App {
         let path = entry.path.clone();
         self.preview.pdf_page = page_index;
         self.preview.pdf_loading = true;
+        self.preview.pdf_error = None;
         let generation = self.worker.request_pdf_page(path, page_index, 1024);
         self.preview.pdf_last_gen = generation;
     }
@@ -721,6 +723,11 @@ impl App {
         }
         if let Some(entry) = self.active_tab().selected_entry() {
             let path = entry.path.clone();
+            let is_pdf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
             let same_pdf = self
                 .preview
                 .pdf_texture
@@ -732,16 +739,21 @@ impl App {
                 self.preview.pdf_total_pages = 0;
                 self.preview.pdf_texture = None;
                 self.preview.pdf_loading = false;
+                self.preview.pdf_error = None;
             }
             let generation = self.worker.request_preview(path, 64 * 1024);
             self.preview.loading = true;
             self.preview.last_gen = generation;
+            if is_pdf && !same_pdf {
+                self.request_pdf_page(0);
+            }
         } else {
             self.preview.data = None;
             self.preview.texture = None;
             self.preview.pdf_texture = None;
             self.preview.loading = false;
             self.preview.pdf_loading = false;
+            self.preview.pdf_error = None;
         }
     }
 
@@ -830,6 +842,7 @@ impl App {
                 } => {
                     if self.preview.pdf_last_gen == generation {
                         self.preview.pdf_loading = false;
+                        self.preview.pdf_error = None;
                         self.preview.pdf_page = page_index;
                         self.preview.pdf_total_pages = total_pages;
                         self.preview.pdf_texture = None;
@@ -847,6 +860,12 @@ impl App {
                             modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
                             mode: 0,
                         });
+                    }
+                }
+                WorkerResponse::PdfPageFailed { generation, path: _, reason } => {
+                    if self.preview.pdf_last_gen == generation {
+                        self.preview.pdf_loading = false;
+                        self.preview.pdf_error = Some(reason);
                     }
                 }
             }
