@@ -191,6 +191,10 @@ pub struct PreviewState {
     pub last_gen: u64,
     pub data: Option<PreviewData>,
     pub texture: Option<(PathBuf, eframe::egui::TextureHandle)>,
+    pub pdf_page: usize,
+    pub pdf_total_pages: usize,
+    pub pdf_loading: bool,
+    pub pdf_texture: Option<(PathBuf, usize, eframe::egui::TextureHandle)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,7 +503,6 @@ impl App {
             worker,
         };
         app.reload_pane(0);
-        app.reload_pane(1);
         app.worker.request_explorer_quick_access();
         app
     }
@@ -508,6 +511,7 @@ impl App {
         self.active_tab().loading
             || (self.dual_pane && self.panes[1].tab().loading)
             || self.preview.loading
+            || self.preview.pdf_loading
             || self.search.loading
     }
 
@@ -651,19 +655,62 @@ impl App {
         }
     }
 
+    pub fn toggle_quicklook(&mut self) {
+        self.quicklook_open = !self.quicklook_open;
+        if self.quicklook_open {
+            self.request_preview_if_enabled();
+            if let Some(entry) = self.active_tab().selected_entry() {
+                let is_pdf = entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+                if is_pdf {
+                    self.request_pdf_page(0);
+                }
+            }
+        }
+    }
+
+    pub fn request_pdf_page(&mut self, page_index: usize) {
+        let Some(entry) = self.active_tab().selected_entry() else {
+            return;
+        };
+        let path = entry.path.clone();
+        self.preview.pdf_page = page_index;
+        self.preview.pdf_loading = true;
+        let generation = self.worker.request_pdf_page(path, page_index, 1024);
+        self.preview.last_gen = generation;
+    }
+
     pub fn request_preview_if_enabled(&mut self) {
-        if !self.preview.enabled {
+        if !self.preview.enabled && !self.quicklook_open {
             return;
         }
         if let Some(entry) = self.active_tab().selected_entry() {
             let path = entry.path.clone();
+            let same_pdf = self
+                .preview
+                .pdf_texture
+                .as_ref()
+                .map(|(p, _, _)| p == &path)
+                .unwrap_or(false);
+            if !same_pdf {
+                self.preview.pdf_page = 0;
+                self.preview.pdf_total_pages = 0;
+                self.preview.pdf_texture = None;
+                self.preview.pdf_loading = false;
+            }
             let generation = self.worker.request_preview(path, 64 * 1024);
             self.preview.loading = true;
             self.preview.last_gen = generation;
         } else {
             self.preview.data = None;
             self.preview.texture = None;
+            self.preview.pdf_texture = None;
             self.preview.loading = false;
+            self.preview.pdf_loading = false;
         }
     }
 
@@ -739,6 +786,35 @@ impl App {
                             });
                         }
                         self.quick_access = merged;
+                    }
+                }
+                WorkerResponse::PdfPageLoaded {
+                    generation,
+                    path,
+                    page_index,
+                    total_pages,
+                    thumb_w,
+                    thumb_h,
+                    rgba,
+                } => {
+                    if self.preview.last_gen == generation {
+                        self.preview.pdf_loading = false;
+                        self.preview.pdf_page = page_index;
+                        self.preview.pdf_total_pages = total_pages;
+                        // Store raw image briefly in PreviewKind::Pdf so GUI uploads to single GPU texture
+                        self.preview.data = Some(crate::fs_worker::PreviewData {
+                            path: path.clone(),
+                            kind: crate::fs_worker::PreviewKind::Pdf {
+                                version: "rendered".to_string(),
+                                approx_pages: total_pages,
+                                thumb: Some((thumb_w, thumb_h, rgba)),
+                            },
+                            is_dir: false,
+                            is_symlink: false,
+                            size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                            modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                            mode: 0,
+                        });
                     }
                 }
             }

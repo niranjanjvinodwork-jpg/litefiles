@@ -144,10 +144,12 @@ impl eframe::App for App {
         render_confirm_modal(self, ctx);
 
         // Adaptive repaint: 0% idle CPU unless worker/toast is active
-        if self.is_busy() || dirty {
-            ctx.request_repaint_after(Duration::from_millis(24));
+        if self.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else if dirty {
+            ctx.request_repaint();
         } else if self.status.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }
@@ -171,9 +173,24 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
             }
             return;
         }
-        if i.modifiers.shift && i.key_pressed(Key::Space) && !text_focused {
-            app.quicklook_open = !app.quicklook_open;
-            return;
+        // Inside Quick Look: Left/Right flip PDF pages cleanly
+        if app.quicklook_open && !text_focused {
+            if app.preview.pdf_total_pages > 1 {
+                if i.key_pressed(Key::ArrowRight) && app.preview.pdf_page + 1 < app.preview.pdf_total_pages {
+                    let next = app.preview.pdf_page + 1;
+                    app.request_pdf_page(next);
+                    return;
+                }
+                if i.key_pressed(Key::ArrowLeft) && app.preview.pdf_page > 0 {
+                    let prev = app.preview.pdf_page - 1;
+                    app.request_pdf_page(prev);
+                    return;
+                }
+            }
+            if i.key_pressed(Key::Space) {
+                app.toggle_quicklook();
+                return;
+            }
         }
         if i.modifiers.command && i.key_pressed(Key::P) {
             app.palette_open = !app.palette_open;
@@ -211,7 +228,7 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
         } else if i.modifiers.command && i.key_pressed(Key::V) {
             app.paste_clipboard();
         } else if i.key_pressed(Key::Space) {
-            app.toggle_preview();
+            app.toggle_quicklook();
         } else if i.key_pressed(Key::F2) {
             app.toggle_dual_pane();
         } else if i.key_pressed(Key::F5) {
@@ -1579,12 +1596,16 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
         .unwrap_or_else(|| data.path.to_string_lossy().into_owned());
     let mut close = false;
     let mut open_path: Option<PathBuf> = None;
+    let mut req_pdf_page: Option<usize> = None;
+    let pdf_page = app.preview.pdf_page;
+    let pdf_total = app.preview.pdf_total_pages;
+    let pdf_loading = app.preview.pdf_loading;
 
     egui::Window::new(format!("Quick Look — {name}"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_size(Vec2::new(720.0, 560.0))
+        .default_size(Vec2::new(760.0, 620.0))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1597,7 +1618,7 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                     .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close (Esc)").clicked() {
+                    if ui.button("Close (Space / Esc)").clicked() {
                         close = true;
                     }
                     if !data.is_dir && ui.button("Open in default app").clicked() {
@@ -1605,6 +1626,34 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             });
+
+            // Interactive multi-page PDF navigation bar
+            if matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0 {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(pdf_page > 0, egui::Button::new("◀ Prev")).clicked() {
+                        req_pdf_page = Some(pdf_page - 1);
+                    }
+                    ui.label(
+                        RichText::new(format!("Page {} / {}", pdf_page + 1, pdf_total))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui.add_enabled(pdf_page + 1 < pdf_total, egui::Button::new("Next ▶")).clicked() {
+                        req_pdf_page = Some(pdf_page + 1);
+                    }
+                    if pdf_total > 1 {
+                        let mut p_one = pdf_page + 1;
+                        let slider = egui::Slider::new(&mut p_one, 1..=pdf_total).show_value(false);
+                        if ui.add(slider).changed() && p_one - 1 != pdf_page {
+                            req_pdf_page = Some(p_one - 1);
+                        }
+                    }
+                    if pdf_loading {
+                        ui.label(RichText::new("Rendering…").size(11.0).color(ACCENT));
+                    }
+                });
+            }
             ui.separator();
 
             ScrollArea::both().id_salt("quicklook_scroll").show(ui, |ui| {
@@ -1625,18 +1674,25 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                     PreviewKind::Pdf { thumb: Some((tw, th, rgba)), version, approx_pages } => {
-                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                        let needs_upload = app
+                            .preview
+                            .pdf_texture
+                            .as_ref()
+                            .map(|(p, pg, _)| p != &data_path || *pg != pdf_page)
+                            .unwrap_or(true);
                         if needs_upload {
                             let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
-                            let tex = ui.ctx().load_texture("preview_img", img, egui::TextureOptions::LINEAR);
-                            app.preview.texture = Some((data_path, tex));
+                            let tex = ui.ctx().load_texture("pdf_page_tex", img, egui::TextureOptions::LINEAR);
+                            app.preview.pdf_texture = Some((data_path, pdf_page, tex));
                         }
-                        if let Some((_, tex)) = &app.preview.texture {
+                        if let Some((_, _, tex)) = &app.preview.pdf_texture {
                             let avail = ui.available_size();
-                            let scale = (avail.x / *tw as f32).min((avail.y - 36.0) / *th as f32).min(2.0).max(0.2);
+                            let scale = (avail.x / *tw as f32).min((avail.y - 24.0) / *th as f32).min(1.6).max(0.2);
                             ui.image((tex.id(), Vec2::new(*tw as f32 * scale, *th as f32 * scale)));
                         }
-                        ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).color(TEXT_MUTED));
+                        if pdf_total == 0 {
+                            ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).color(TEXT_MUTED));
+                        }
                     }
                     PreviewKind::Text { lines, .. } => {
                         ui.add(
@@ -1672,7 +1728,11 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                     PreviewKind::Pdf { version, approx_pages, thumb: None } => {
-                        ui.label(format!("PDF {version}  •  ~{approx_pages} pages"));
+                        if pdf_loading {
+                            ui.label(RichText::new("Rendering PDF page…").color(ACCENT));
+                        } else {
+                            ui.label(format!("PDF {version}  •  ~{approx_pages} pages"));
+                        }
                     }
                     PreviewKind::Error(e) => {
                         ui.colored_label(ERR_RED, e);
@@ -1681,6 +1741,9 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             });
         });
 
+    if let Some(pg) = req_pdf_page {
+        app.request_pdf_page(pg);
+    }
     if let Some(p) = open_path {
         if let Err(e) = open_with_system(&p) {
             app.set_status(e, true);

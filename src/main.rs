@@ -5,6 +5,7 @@ mod format;
 mod fs_worker;
 mod gui;
 mod hotkey_win;
+mod icon;
 mod sort;
 mod win_shell;
 
@@ -80,6 +81,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("litefiles")
+            .with_icon(icon::app_icon())
             .with_inner_size([1160.0, 720.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()

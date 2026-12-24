@@ -296,10 +296,118 @@ mod imp {
         }
         results
     }
+
+    /// Render a single exact page of any PDF using Windows 11's built-in WinRT
+    /// `Windows.Data.Pdf.PdfDocument` API (zero external DLLs/crates).
+    /// Returns `(total_pages, width, height, rgba_bytes)`.
+    pub fn render_pdf_page(
+        path: &Path,
+        page_index: usize,
+        max_width: u32,
+    ) -> Option<(usize, usize, usize, Vec<u8>)> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let out_path = std::env::temp_dir().join(format!(
+            "litefiles_pdf_{}_{}.png",
+            std::process::id(),
+            page_index
+        ));
+
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+Function AwaitAction($WinRtTask) {
+    $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+}
+
+$pdfPath = $env:LF_PDF_PATH
+$outPath = $env:LF_PDF_OUT
+$pageIdx = [int]$env:LF_PDF_PAGE
+$maxW = [uint32]$env:LF_PDF_WIDTH
+
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$count = [int]$doc.PageCount
+if ($pageIdx -ge $count) { $pageIdx = [Math]::Max(0, $count - 1) }
+
+$page = $doc.GetPage([uint32]$pageIdx)
+$opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+if ($page.Size.Width -gt 0 -and $page.Size.Width -gt $maxW) {
+    $opts.DestinationWidth = $maxW
+} elseif ($maxW -gt 0) {
+    $opts.DestinationWidth = $maxW
+}
+
+$outFile = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync([System.IO.Path]::GetDirectoryName($outPath))) ([Windows.Storage.StorageFolder])
+$target = Await ($outFile.CreateFileAsync([System.IO.Path]::GetFileName($outPath), [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+$stream = Await ($target.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+try {
+    AwaitAction ($page.RenderToStreamAsync($stream, $opts))
+} finally {
+    $stream.Dispose()
+    $page.Dispose()
+}
+Write-Output "PAGES=$count"
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("LF_PDF_PATH", path)
+            .env("LF_PDF_OUT", &out_path)
+            .env("LF_PDF_PAGE", page_index.to_string())
+            .env("LF_PDF_WIDTH", max_width.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&out_path);
+            return None;
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let total_pages = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("PAGES="))
+            .and_then(|s| s.trim().parse::<usize>().ok())?;
+
+        let img = image::open(&out_path).ok()?;
+        let _ = std::fs::remove_file(&out_path);
+        let rgba = img.to_rgba8();
+        let w = rgba.width() as usize;
+        let h = rgba.height() as usize;
+        Some((total_pages, w, h, rgba.into_raw()))
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{get_drive_label, get_shell_thumbnail, read_explorer_quick_access};
+pub use imp::{get_drive_label, get_shell_thumbnail, read_explorer_quick_access, render_pdf_page};
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
@@ -317,4 +425,14 @@ pub fn get_shell_thumbnail(_path: &std::path::Path, _max_dim: i32) -> Option<(us
 #[allow(dead_code)]
 pub fn read_explorer_quick_access() -> Vec<(String, std::path::PathBuf)> {
     Vec::new()
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn render_pdf_page(
+    _path: &std::path::Path,
+    _page_index: usize,
+    _max_width: u32,
+) -> Option<(usize, usize, usize, Vec<u8>)> {
+    None
 }

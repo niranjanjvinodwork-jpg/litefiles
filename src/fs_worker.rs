@@ -45,6 +45,12 @@ pub enum WorkerRequest {
         max_results: usize,
     },
     LoadExplorerQuickAccess,
+    LoadPdfPage {
+        generation: u64,
+        path: PathBuf,
+        page_index: usize,
+        max_width: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -123,6 +129,15 @@ pub enum WorkerResponse {
     },
     ExplorerQuickAccessLoaded {
         items: Vec<(String, PathBuf)>,
+    },
+    PdfPageLoaded {
+        generation: u64,
+        path: PathBuf,
+        page_index: usize,
+        total_pages: usize,
+        thumb_w: usize,
+        thumb_h: usize,
+        rgba: Vec<u8>,
     },
 }
 
@@ -237,6 +252,31 @@ impl FsWorker {
                             let items = crate::win_shell::read_explorer_quick_access();
                             let _ = res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
                         }
+                        WorkerRequest::LoadPdfPage {
+                            generation,
+                            path,
+                            page_index,
+                            max_width,
+                        } => {
+                            if pg.load(AtomicOrdering::Relaxed) != generation {
+                                continue;
+                            }
+                            if let Some((total_pages, thumb_w, thumb_h, rgba)) =
+                                crate::win_shell::render_pdf_page(&path, page_index, max_width)
+                            {
+                                if pg.load(AtomicOrdering::Relaxed) == generation {
+                                    let _ = res_tx.send(WorkerResponse::PdfPageLoaded {
+                                        generation,
+                                        path,
+                                        page_index,
+                                        total_pages,
+                                        thumb_w,
+                                        thumb_h,
+                                        rgba,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             })
@@ -253,6 +293,17 @@ impl FsWorker {
 
     pub fn request_explorer_quick_access(&self) {
         let _ = self.tx.send(WorkerRequest::LoadExplorerQuickAccess);
+    }
+
+    pub fn request_pdf_page(&self, path: PathBuf, page_index: usize, max_width: u32) -> u64 {
+        let generation = self.preview_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let _ = self.tx.send(WorkerRequest::LoadPdfPage {
+            generation,
+            path,
+            page_index,
+            max_width,
+        });
+        generation
     }
 
     pub fn request_dir(
@@ -329,18 +380,18 @@ pub fn read_dir_sorted(
         };
         let os_name = entry.file_name();
         let name = os_name.to_string_lossy().into_owned();
-        let is_hidden = is_hidden_entry(&entry.path(), &name);
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).ok();
+        let is_hidden = is_hidden_from_meta(&name, meta.as_ref());
         if is_hidden && !show_hidden {
             continue;
         }
-        let entry_path = entry.path();
-        let meta = fs::symlink_metadata(&entry_path).ok();
         let is_symlink = meta
             .as_ref()
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         let target_meta = if is_symlink {
-            fs::metadata(&entry_path).ok().or(meta.clone())
+            fs::metadata(&entry_path).ok().or(meta)
         } else {
             meta
         };
@@ -375,19 +426,18 @@ pub fn read_dir_sorted(
 }
 
 #[cfg(windows)]
-fn is_hidden_entry(path: &Path, name: &str) -> bool {
+fn is_hidden_from_meta(name: &str, meta: Option<&fs::Metadata>) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     if name.starts_with('.') {
         return true;
     }
-    fs::symlink_metadata(path)
-        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+    meta.map(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
         .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
-fn is_hidden_entry(_path: &Path, name: &str) -> bool {
+fn is_hidden_from_meta(name: &str, _meta: Option<&fs::Metadata>) -> bool {
     name.starts_with('.')
 }
 
