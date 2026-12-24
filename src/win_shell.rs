@@ -72,7 +72,7 @@ mod imp {
     }
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
-    const SIIGBF_RESIZETOFIT: i32 = 0x00;
+    const SIIGBF_THUMBNAILONLY: i32 = 0x08;
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
 
@@ -222,7 +222,7 @@ mod imp {
             let hr_img = ((*vtbl).get_image)(
                 raw_factory,
                 Size { cx: max_dim, cy: max_dim },
-                SIIGBF_RESIZETOFIT,
+                SIIGBF_THUMBNAILONLY,
                 &mut hbitmap,
             );
 
@@ -431,15 +431,22 @@ for ($i = $startIdx; $i -le $endIdx; $i++) {
 Write-Output "PAGES=$count"
 "#;
 
+        let ps1_path = cache_dir.join("render.ps1");
+        if std::fs::write(&ps1_path, script).is_err() {
+            return None;
+        }
+
         let out = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
-                "-Command",
-                script,
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
             ])
+            .arg(&ps1_path)
             .env("LF_PDF_PATH", path)
             .env("LF_PDF_CACHE", &cache_dir)
             .env("LF_PDF_KEY", key.to_string())
@@ -450,6 +457,8 @@ Write-Output "PAGES=$count"
             .ok()?;
 
         if !out.status.success() {
+            let err_log = cache_dir.join("last_error.txt");
+            let _ = std::fs::write(&err_log, &out.stderr);
             return None;
         }
 

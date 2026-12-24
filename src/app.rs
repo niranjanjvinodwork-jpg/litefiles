@@ -831,6 +831,7 @@ impl App {
                         self.preview.pdf_loading = false;
                         self.preview.pdf_page = page_index;
                         self.preview.pdf_total_pages = total_pages;
+                        self.preview.pdf_texture = None;
                         // Store raw image briefly in PreviewKind::Pdf so GUI uploads to single GPU texture
                         self.preview.data = Some(crate::fs_worker::PreviewData {
                             path: path.clone(),

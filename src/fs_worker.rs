@@ -618,13 +618,12 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 3. PDF header + real Windows Shell cover page thumbnail
+    // 3. PDF header (real rendered pages load on dedicated litefiles-pdf thread via Windows.Data.Pdf)
     if ext == "pdf" {
         if let Some((version, approx_pages)) = inspect_pdf(path) {
-            let thumb = crate::win_shell::get_shell_thumbnail(path, 512);
             return PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::Pdf { version, approx_pages, thumb },
+                kind: PreviewKind::Pdf { version, approx_pages, thumb: None },
                 is_dir: false,
                 is_symlink,
                 size,
@@ -759,12 +758,12 @@ fn inspect_pdf(path: &Path) -> Option<(String, usize)> {
     if n < 8 || !hdr.starts_with(b"%PDF-") {
         return None;
     }
-    let version = String::from_utf8_lossy(&hdr[5..n])
-        .lines()
-        .next()
-        .unwrap_or("1.x")
-        .trim()
-        .to_string();
+    let version: String = hdr[5..n]
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit() || b == b'.')
+        .map(|&b| b as char)
+        .collect();
+    let version = if version.is_empty() { "1.x".to_string() } else { version };
 
     // Fast scan up to 4 MB for page count estimate
     let cap = 4 * 1024 * 1024usize;
