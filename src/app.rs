@@ -288,6 +288,7 @@ pub struct App {
     pub confirm: Option<ConfirmModal>,
     pub properties: Option<PropertiesInfo>,
     pub multi_selected: HashSet<PathBuf>,
+    #[allow(dead_code)]
     pub tags: HashMap<PathBuf, u8>,
     pub sys_icons: HashMap<String, Option<eframe::egui::TextureHandle>>,
     pub palette_open: bool,

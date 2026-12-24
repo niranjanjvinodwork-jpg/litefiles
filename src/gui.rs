@@ -1743,12 +1743,18 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
         format!("Quick Look — {name}")
     };
 
+    let screen = ctx.screen_rect().size();
+    let win_w = (screen.x * 0.64).clamp(540.0, 820.0);
+    let win_h = (screen.y * 0.78).clamp(420.0, 640.0);
+
     egui::Window::new(title)
         .collapsible(false)
-        .resizable(true)
+        .resizable(false)
+        .constrain(true)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_size(Vec2::new(900.0, 680.0))
+        .fixed_size(Vec2::new(win_w, win_h))
         .show(ctx, |ui| {
+            ui.set_max_width(win_w - 16.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
@@ -1760,7 +1766,7 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                     .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close (Space / Esc)").clicked() {
+                    if ui.button("Close (Esc)").clicked() {
                         close = true;
                     }
                     if !data.is_dir && ui.button("Open in default app").clicked() {
@@ -1770,7 +1776,8 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             });
 
             // Interactive multi-page PDF navigation bar
-            if matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0 {
+            let is_pdf_bar = matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0;
+            if is_pdf_bar {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.add_enabled(pdf_page > 0, egui::Button::new("◀ Prev")).clicked() {
@@ -1792,39 +1799,44 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                     if pdf_loading {
-                        ui.label(RichText::new("Rendering page…").size(11.0).color(ACCENT));
+                        ui.label(RichText::new("Rendering…").size(11.0).color(ACCENT));
                     }
                 });
             }
             ui.separator();
 
+            let header_used = if is_pdf_bar { 104.0 } else { 70.0 };
+            let body_h = (win_h - header_used).max(240.0);
             let data_path = data.path.clone();
+
             if let PreviewKind::Pdf { version, approx_pages, thumb } = &data.kind {
-                let avail = ui.available_size();
-                let strip_w = if pdf_total > 1 { 112.0 } else { 0.0 };
+                let strip_w = if pdf_total > 1 { 108.0 } else { 0.0 };
+                let canvas_w = (win_w - strip_w - 36.0).max(260.0);
+
                 ui.horizontal(|ui| {
-                    // Left scrollable page selector strip (Image 2 reference layout)
+                    // Left scrollable page selector strip (compact mini-screen layout)
                     if pdf_total > 1 {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(strip_w, avail.y),
+                            Vec2::new(strip_w, body_h),
                             Layout::top_down(Align::Center),
                             |ui| {
                                 Frame::new()
                                     .fill(BG_WINDOW)
                                     .stroke(Stroke::new(1.0_f32, BORDER))
                                     .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(6))
+                                    .inner_margin(Margin::same(5))
                                     .show(ui, |ui| {
                                         ScrollArea::vertical()
                                             .id_salt("pdf_page_strip")
-                                            .auto_shrink([false, false])
+                                            .max_height(body_h - 12.0)
+                                            .auto_shrink([true, false])
                                             .show(ui, |ui| {
                                                 for idx in 0..pdf_total {
                                                     let active = idx == pdf_page;
                                                     let card_col = if active { BG_SELECTED } else { BG_ELEVATED };
                                                     let stroke_col = if active { ACCENT } else { BORDER };
                                                     let (rect, resp) = ui.allocate_exact_size(
-                                                        Vec2::new(82.0, 56.0),
+                                                        Vec2::new(78.0, 50.0),
                                                         Sense::click(),
                                                     );
                                                     ui.painter().rect_filled(rect, CornerRadius::same(4), card_col);
@@ -1834,10 +1846,9 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                                                         Stroke::new(if active { 2.0_f32 } else { 1.0_f32 }, stroke_col),
                                                         StrokeKind::Inside,
                                                     );
-                                                    // Mini page sheet silhouette
                                                     let sheet = Rect::from_center_size(
                                                         Pos2::new(rect.center().x, rect.center().y - 5.0),
-                                                        Vec2::new(26.0, 32.0),
+                                                        Vec2::new(22.0, 26.0),
                                                     );
                                                     ui.painter().rect_filled(
                                                         sheet,
@@ -1845,10 +1856,10 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                                                         Color32::from_rgb(235, 238, 242),
                                                     );
                                                     ui.painter().text(
-                                                        Pos2::new(rect.center().x, rect.bottom() - 9.0),
+                                                        Pos2::new(rect.center().x, rect.bottom() - 8.0),
                                                         Align2::CENTER_CENTER,
                                                         format!("Page {}", idx + 1),
-                                                        FontId::proportional(10.0),
+                                                        FontId::proportional(9.5),
                                                         if active { Color32::WHITE } else { TEXT_MUTED },
                                                     );
                                                     if resp.clicked() && idx != pdf_page {
@@ -1863,64 +1874,74 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(8.0);
                     }
 
-                    // Center full crisp rendered PDF page
+                    // Center crisp rendered PDF page scaled to fit the mini-screen
                     ui.allocate_ui_with_layout(
-                        Vec2::new((avail.x - strip_w - 12.0).max(200.0), avail.y),
+                        Vec2::new(canvas_w, body_h),
                         Layout::top_down(Align::Center),
                         |ui| {
-                            ScrollArea::both().id_salt("pdf_canvas_scroll").show(ui, |ui| {
-                                if let Some((tw, th, rgba)) = thumb {
-                                    let needs_upload = app
-                                        .preview
-                                        .pdf_texture
-                                        .as_ref()
-                                        .map(|(p, pg, _)| p != &data_path || *pg != pdf_page)
-                                        .unwrap_or(true);
-                                    if needs_upload {
-                                        let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
-                                        let tex = ui.ctx().load_texture("pdf_page_tex", img, egui::TextureOptions::LINEAR);
-                                        app.preview.pdf_texture = Some((data_path.clone(), pdf_page, tex));
+                            ScrollArea::both()
+                                .id_salt("pdf_canvas_scroll")
+                                .max_width(canvas_w)
+                                .max_height(body_h)
+                                .show(ui, |ui| {
+                                    if let Some((tw, th, rgba)) = thumb {
+                                        let needs_upload = app
+                                            .preview
+                                            .pdf_texture
+                                            .as_ref()
+                                            .map(|(p, pg, _)| p != &data_path || *pg != pdf_page)
+                                            .unwrap_or(true);
+                                        if needs_upload {
+                                            let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
+                                            let tex = ui.ctx().load_texture("pdf_page_tex", img, egui::TextureOptions::LINEAR);
+                                            app.preview.pdf_texture = Some((data_path.clone(), pdf_page, tex));
+                                        }
+                                        if let Some((_, _, tex)) = &app.preview.pdf_texture {
+                                            let fit_w = (canvas_w - 16.0).max(160.0);
+                                            let fit_h = (body_h - 12.0).max(160.0);
+                                            let scale = (fit_w / *tw as f32).min(fit_h / *th as f32).min(1.8).max(0.2);
+                                            let draw_sz = Vec2::new(*tw as f32 * scale, *th as f32 * scale);
+                                            ui.image((tex.id(), draw_sz));
+                                        }
+                                    } else if pdf_loading {
+                                        ui.add_space(60.0);
+                                        ui.label(RichText::new("Rendering PDF page…").size(14.0).color(ACCENT));
+                                    } else {
+                                        ui.add_space(40.0);
+                                        ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).size(14.0).color(TEXT_PRIMARY));
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Click \"Open in default app\" above to view this PDF.")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
                                     }
-                                    if let Some((_, _, tex)) = &app.preview.pdf_texture {
-                                        let box_sz = ui.available_size();
-                                        let scale = (box_sz.x / *tw as f32).min(box_sz.y / *th as f32).min(1.6).max(0.25);
-                                        let draw_sz = Vec2::new(*tw as f32 * scale, *th as f32 * scale);
-                                        ui.image((tex.id(), draw_sz));
-                                    }
-                                } else if pdf_loading {
-                                    ui.add_space(60.0);
-                                    ui.label(RichText::new("Rendering PDF page…").size(14.0).color(ACCENT));
-                                } else {
-                                    ui.add_space(40.0);
-                                    ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).size(14.0).color(TEXT_PRIMARY));
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("Click \"Open in default app\" above to view this PDF.")
-                                            .size(12.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
-                            });
+                                });
                         },
                     );
                 });
             } else {
-                ScrollArea::both().id_salt("quicklook_scroll").show(ui, |ui| {
-                    match &data.kind {
-                        PreviewKind::Image { thumb_w, thumb_h, rgba, .. }
-                        | PreviewKind::ShellPreview { thumb_w, thumb_h, rgba, .. } => {
-                            let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
-                            if needs_upload {
-                                let img = egui::ColorImage::from_rgba_unmultiplied([*thumb_w, *thumb_h], rgba);
-                                let tex = ui.ctx().load_texture("preview_img", img, egui::TextureOptions::LINEAR);
-                                app.preview.texture = Some((data_path, tex));
+                ScrollArea::both()
+                    .id_salt("quicklook_scroll")
+                    .max_width(win_w - 24.0)
+                    .max_height(body_h)
+                    .show(ui, |ui| {
+                        match &data.kind {
+                            PreviewKind::Image { thumb_w, thumb_h, rgba, .. }
+                            | PreviewKind::ShellPreview { thumb_w, thumb_h, rgba, .. } => {
+                                let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                                if needs_upload {
+                                    let img = egui::ColorImage::from_rgba_unmultiplied([*thumb_w, *thumb_h], rgba);
+                                    let tex = ui.ctx().load_texture("preview_img", img, egui::TextureOptions::LINEAR);
+                                    app.preview.texture = Some((data_path, tex));
+                                }
+                                if let Some((_, tex)) = &app.preview.texture {
+                                    let fit_w = (win_w - 40.0).max(160.0);
+                                    let fit_h = (body_h - 16.0).max(160.0);
+                                    let scale = (fit_w / *thumb_w as f32).min(fit_h / *thumb_h as f32).min(2.0).max(0.2);
+                                    ui.image((tex.id(), Vec2::new(*thumb_w as f32 * scale, *thumb_h as f32 * scale)));
+                                }
                             }
-                            if let Some((_, tex)) = &app.preview.texture {
-                                let avail = ui.available_size();
-                                let scale = (avail.x / *thumb_w as f32).min(avail.y / *thumb_h as f32).min(2.0).max(0.2);
-                                ui.image((tex.id(), Vec2::new(*thumb_w as f32 * scale, *thumb_h as f32 * scale)));
-                            }
-                        }
                         PreviewKind::Text { lines, .. } => {
                             ui.add(
                                 egui::Label::new(
