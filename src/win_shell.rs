@@ -357,18 +357,302 @@ mod imp {
         Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
     }
 
+    struct PreviewDaemon {
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+        stdout: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    impl PreviewDaemon {
+        fn start() -> Result<Self, String> {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+            let cache_dir = std::env::temp_dir().join("litefiles_pdf_cache");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let ps1_path = cache_dir.join("preview_daemon.ps1");
+
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    if (-not $netTask.Wait(20000)) { throw 'PDF operation timed out (20s)' }
+    $netTask.Result
+}
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+Function AwaitAction($WinRtTask) {
+    $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
+    if (-not $netTask.Wait(20000)) { throw 'PDF render timed out (20s)' }
+}
+
+$lastPdfPath = ''
+$lastPdfDoc = $null
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $parts = $line -split "`t"
+    $cmd = $parts[0]
+    try {
+        if ($cmd -eq 'PDF' -and $parts.Length -ge 6) {
+            $pdfPath = $parts[1]
+            $cDir = $parts[2]
+            $key = $parts[3]
+            $startIdx = [int]$parts[4]
+            $maxW = [uint32]$parts[5]
+            if ($pdfPath -ne $lastPdfPath -or $null -eq $lastPdfDoc) {
+                $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+                $lastPdfDoc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+                $lastPdfPath = $pdfPath
+            }
+            $count = [int]$lastPdfDoc.PageCount
+            if ($count -le 0) { throw 'PDF has no pages' }
+            if ($startIdx -ge $count) { $startIdx = $count - 1 }
+            $full = [System.IO.Path]::Combine($cDir, "${key}_p${startIdx}.png")
+            if (-not (Test-Path -LiteralPath $full)) {
+                $page = $lastPdfDoc.GetPage([uint32]$startIdx)
+                $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+                if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
+                $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+                try {
+                    AwaitAction ($page.RenderToStreamAsync($mem, $opts))
+                    $mem.Seek(0)
+                    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($mem)
+                    $fs = [System.IO.File]::Create($full)
+                    try { $netStream.CopyTo($fs) } finally { $fs.Dispose(); $netStream.Dispose() }
+                } finally {
+                    $mem.Dispose()
+                    $page.Dispose()
+                }
+            }
+            [Console]::Out.WriteLine("PAGES=$count")
+        } elseif ($cmd -eq 'OFFICE' -and $parts.Length -ge 2) {
+            $p = $parts[1]
+            $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($p)
+            try {
+                function Read-EntryXml($name) {
+                    $e = $zip.GetEntry($name)
+                    if ($null -eq $e) { return $null }
+                    $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
+                    try { return [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+                }
+                if ($ext -eq '.docx') {
+                    $xml = Read-EntryXml 'word/document.xml'
+                    if ($null -ne $xml) {
+                        $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+                        $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
+                        [Console]::Out.WriteLine('TYPE=WORD')
+                        $c = 0
+                        foreach ($para in $xml.SelectNodes('//w:body/w:p', $ns)) {
+                            $txt = (($para.SelectNodes('.//w:t', $ns) | ForEach-Object { $_.'#text' }) -join '')
+                            if ($txt.Trim().Length -gt 0) {
+                                [Console]::Out.WriteLine($txt)
+                                $c++
+                                if ($c -ge 180) { break }
+                            }
+                        }
+                    }
+                } elseif ($ext -eq '.xlsx' -or $ext -eq '.xlsm') {
+                    $shared = @()
+                    $ss = Read-EntryXml 'xl/sharedStrings.xml'
+                    if ($null -ne $ss) {
+                        $sns = New-Object System.Xml.XmlNamespaceManager($ss.NameTable)
+                        $sns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+                        foreach ($si in $ss.SelectNodes('//s:si', $sns)) {
+                            $shared += (($si.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.'#text' }) -join '')
+                        }
+                    }
+                    $sheetName = 'Sheet1'
+                    $wb = Read-EntryXml 'xl/workbook.xml'
+                    if ($null -ne $wb) {
+                        $wns = New-Object System.Xml.XmlNamespaceManager($wb.NameTable)
+                        $wns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+                        $first = $wb.SelectSingleNode('//s:sheets/s:sheet[1]', $wns)
+                        if ($null -ne $first -and $first.name) { $sheetName = $first.name }
+                    }
+                    $sheetEntry = $zip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/sheet*.xml' } | Sort-Object FullName | Select-Object -First 1
+                    if ($null -ne $sheetEntry) {
+                        $sr = New-Object System.IO.StreamReader($sheetEntry.Open(), [System.Text.Encoding]::UTF8)
+                        try { $sxml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+                        $ns = New-Object System.Xml.XmlNamespaceManager($sxml.NameTable)
+                        $ns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+                        [Console]::Out.WriteLine('TYPE=EXCEL')
+                        [Console]::Out.WriteLine("SHEET=$sheetName")
+                        $rc = 0
+                        foreach ($row in $sxml.SelectNodes('//s:sheetData/s:row', $ns)) {
+                            $cells = @()
+                            foreach ($c in $row.SelectNodes('s:c', $ns)) {
+                                if ($cells.Count -ge 14) { break }
+                                $t = $c.GetAttribute('t')
+                                $val = ''
+                                if ($t -eq 's') {
+                                    $v = $c.SelectSingleNode('s:v', $ns)
+                                    if ($null -ne $v) {
+                                        $idx = 0
+                                        if ([int]::TryParse($v.InnerText, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
+                                            $val = $shared[$idx]
+                                        }
+                                    }
+                                } elseif ($t -eq 'inlineStr') {
+                                    $val = (($c.SelectNodes('.//s:t', $ns) | ForEach-Object { $_.'#text' }) -join '')
+                                } else {
+                                    $v = $c.SelectSingleNode('s:v', $ns)
+                                    if ($null -ne $v) { $val = $v.InnerText }
+                                }
+                                $cells += ($val -replace "[\r\n\t]+", ' ')
+                            }
+                            if ($cells.Count -gt 0) {
+                                [Console]::Out.WriteLine(($cells -join "`t"))
+                                $rc++
+                                if ($rc -ge 45) { break }
+                            }
+                        }
+                    }
+                } elseif ($ext -eq '.pptx') {
+                    $slides = $zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]($_.Name -replace '\D', '') }
+                    [Console]::Out.WriteLine('TYPE=PPT')
+                    [Console]::Out.WriteLine("SLIDES=$($slides.Count)")
+                    $shown = 0
+                    foreach ($sl in $slides) {
+                        $shown++
+                        if ($shown -gt 10) { break }
+                        $sr = New-Object System.IO.StreamReader($sl.Open(), [System.Text.Encoding]::UTF8)
+                        try { $xml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+                        $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+                        $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+                        [Console]::Out.WriteLine("--- Slide $shown ---")
+                        foreach ($p in $xml.SelectNodes('//a:p', $ns)) {
+                            $txt = (($p.SelectNodes('.//a:t', $ns) | ForEach-Object { $_.'#text' }) -join '')
+                            if ($txt.Trim().Length -gt 0) { [Console]::Out.WriteLine($txt) }
+                        }
+                    }
+                }
+            } finally {
+                $zip.Dispose()
+            }
+        }
+    } catch {
+        $msg = $_.Exception.Message
+        if ($_.Exception.InnerException -and $_.Exception.InnerException.Message) {
+            $msg = $_.Exception.InnerException.Message
+        }
+        $msg = ($msg -replace "[\r\n]+", ' ').Trim()
+        [Console]::Out.WriteLine("ERR=$msg")
+    }
+    [Console]::Out.WriteLine('<<END>>')
+    [Console]::Out.Flush()
+}
+"#;
+            std::fs::write(&ps1_path, script)
+                .map_err(|e| format!("Failed to write preview daemon: {e}"))?;
+
+            let mut child = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&ps1_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+                .spawn()
+                .map_err(|e| format!("Failed to start preview daemon: {e}"))?;
+
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "Failed to open daemon stdin".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Failed to open daemon stdout".to_string())?;
+            Ok(Self {
+                child,
+                stdin,
+                stdout: std::io::BufReader::new(stdout),
+            })
+        }
+
+        fn request(&mut self, cmd: &str) -> Result<Vec<String>, String> {
+            use std::io::{BufRead, Write};
+            writeln!(self.stdin, "{cmd}").map_err(|e| format!("Daemon write failed: {e}"))?;
+            self.stdin.flush().map_err(|e| format!("Daemon flush failed: {e}"))?;
+            let mut out = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = self
+                    .stdout
+                    .read_line(&mut line)
+                    .map_err(|e| format!("Daemon read failed: {e}"))?;
+                if n == 0 {
+                    return Err("Preview daemon exited".to_string());
+                }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed == "<<END>>" {
+                    break;
+                }
+                out.push(trimmed.to_string());
+            }
+            Ok(out)
+        }
+    }
+
+    fn daemon_call(cmd: &str) -> Result<Vec<String>, String> {
+        static DAEMON: std::sync::OnceLock<std::sync::Mutex<Option<PreviewDaemon>>> =
+            std::sync::OnceLock::new();
+        let mtx = DAEMON.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = mtx
+            .lock()
+            .map_err(|_| "Preview daemon lock poisoned".to_string())?;
+        if guard.is_none() {
+            *guard = Some(PreviewDaemon::start()?);
+        }
+        let res = guard.as_mut().unwrap().request(cmd);
+        if res.is_err() {
+            // Restart cleanly once on crash/EOF
+            if let Some(mut d) = guard.take() {
+                let _ = d.child.kill();
+            }
+            *guard = Some(PreviewDaemon::start()?);
+            return guard.as_mut().unwrap().request(cmd);
+        }
+        res
+    }
+
     /// Render a single exact page of any PDF using Windows 11's built-in WinRT
-    /// `Windows.Data.Pdf.PdfDocument` API with session temp caching and 2-page prefetch.
+    /// `Windows.Data.Pdf.PdfDocument` API via the warm persistent PreviewDaemon.
     /// Returns `(total_pages, width, height, rgba_bytes)`.
     pub fn render_pdf_page(
         path: &Path,
         page_index: usize,
         max_width: u32,
     ) -> Result<(usize, usize, usize, Vec<u8>), String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-
         let cache_dir = std::env::temp_dir().join("litefiles_pdf_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
         let key = hash_path(path);
@@ -387,114 +671,14 @@ mod imp {
             }
         }
 
-        let script = r#"
-$ErrorActionPreference = 'Stop'
-try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
-    [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
-    [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
-    [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
-
-    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-    Function Await($WinRtTask, $ResultType) {
-        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-        $netTask = $asTask.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(20000)) { throw 'PDF operation timed out (20s)' }
-        $netTask.Result
-    }
-    $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-    })[0]
-    Function AwaitAction($WinRtTask) {
-        $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(20000)) { throw 'PDF render timed out (20s)' }
-    }
-
-    $pdfPath = $env:LF_PDF_PATH
-    $cacheDir = $env:LF_PDF_CACHE
-    $key = $env:LF_PDF_KEY
-    $startIdx = [int]$env:LF_PDF_PAGE
-    $maxW = [uint32]$env:LF_PDF_WIDTH
-
-    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
-    $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-    $count = [int]$doc.PageCount
-    if ($count -le 0) { throw 'PDF has no pages' }
-    if ($startIdx -ge $count) { $startIdx = $count - 1 }
-
-    $full = [System.IO.Path]::Combine($cacheDir, "${key}_p${startIdx}.png")
-    if (-not (Test-Path -LiteralPath $full)) {
-        $page = $doc.GetPage([uint32]$startIdx)
-        $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-        if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
-        $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-        try {
-            AwaitAction ($page.RenderToStreamAsync($mem, $opts))
-            $mem.Seek(0)
-            $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($mem)
-            $fs = [System.IO.File]::Create($full)
-            try {
-                $netStream.CopyTo($fs)
-            } finally {
-                $fs.Dispose()
-                $netStream.Dispose()
-            }
-        } finally {
-            $mem.Dispose()
-            $page.Dispose()
+        let clean_path = path.to_string_lossy().replace('\t', " ");
+        let clean_cache = cache_dir.to_string_lossy().replace('\t', " ");
+        let cmd = format!("PDF\t{clean_path}\t{clean_cache}\t{key}\t{page_index}\t{max_width}");
+        let lines = daemon_call(&cmd)?;
+        if let Some(err) = lines.iter().find_map(|l| l.strip_prefix("ERR=")) {
+            return Err(err.to_string());
         }
-    }
-    Write-Output "PAGES=$count"
-} catch {
-    $msg = $_.Exception.Message
-    if ($_.Exception.InnerException -and $_.Exception.InnerException.Message) {
-        $msg = $_.Exception.InnerException.Message
-    }
-    [Console]::Error.WriteLine($msg)
-    exit 1
-}
-"#;
-
-        let ps1_path = cache_dir.join("render.ps1");
-        std::fs::write(&ps1_path, script)
-            .map_err(|e| format!("Failed to write helper script: {e}"))?;
-
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&ps1_path)
-            .env("LF_PDF_PATH", path)
-            .env("LF_PDF_CACHE", &cache_dir)
-            .env("LF_PDF_KEY", key.to_string())
-            .env("LF_PDF_PAGE", page_index.to_string())
-            .env("LF_PDF_WIDTH", max_width.to_string())
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .output()
-            .map_err(|e| format!("Failed to start PDF renderer: {e}"))?;
-
-        if !out.status.success() {
-            let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let err_log = cache_dir.join("last_error.txt");
-            let _ = std::fs::write(&err_log, &err_text);
-            let short = err_text
-                .lines()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("PDF rendering failed");
-            return Err(short.to_string());
-        }
-
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = lines.join("\n");
         let total_pages = stdout
             .lines()
             .find_map(|l| l.strip_prefix("PAGES="))
@@ -629,12 +813,8 @@ try {
     }
 
     /// Extract readable text (Word/PowerPoint) or spreadsheet table rows (Excel)
-    /// from `.docx`, `.xlsx`, `.xlsm`, or `.pptx` using Windows' built-in .NET ZipFile.
+    /// from `.docx`, `.xlsx`, `.xlsm`, or `.pptx` via the warm persistent PreviewDaemon.
     pub fn extract_office_preview(path: &Path) -> Option<super::OfficeContent> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -643,159 +823,13 @@ try {
         if !matches!(ext.as_str(), "docx" | "xlsx" | "xlsm" | "pptx") {
             return None;
         }
-
-        let cache_dir = std::env::temp_dir().join("litefiles_office_cache");
-        let _ = std::fs::create_dir_all(&cache_dir);
-        let ps1_path = cache_dir.join("extract.ps1");
-
-        let script = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $p = $env:LF_OFFICE_PATH
-    $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($p)
-    try {
-        function Read-EntryXml($name) {
-            $e = $zip.GetEntry($name)
-            if ($null -eq $e) { return $null }
-            $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
-            try { return [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
-        }
-        if ($ext -eq '.docx') {
-            $xml = Read-EntryXml 'word/document.xml'
-            if ($null -eq $xml) { exit 0 }
-            $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-            $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
-            $paras = $xml.SelectNodes('//w:body/w:p', $ns)
-            $count = 0
-            Write-Output 'TYPE=WORD'
-            foreach ($para in $paras) {
-                $texts = $para.SelectNodes('.//w:t', $ns)
-                $line = ($texts | ForEach-Object { $_.'#text' }) -join ''
-                if ($line.Trim().Length -gt 0) {
-                    Write-Output $line
-                    $count++
-                    if ($count -ge 180) { break }
-                }
-            }
-        } elseif ($ext -eq '.xlsx' -or $ext -eq '.xlsm') {
-            $shared = @()
-            $ss = Read-EntryXml 'xl/sharedStrings.xml'
-            if ($null -ne $ss) {
-                $sns = New-Object System.Xml.XmlNamespaceManager($ss.NameTable)
-                $sns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
-                foreach ($si in $ss.SelectNodes('//s:si', $sns)) {
-                    $ts = $si.SelectNodes('.//s:t', $sns)
-                    $shared += (($ts | ForEach-Object { $_.'#text' }) -join '')
-                }
-            }
-            $sheetName = 'Sheet1'
-            $wb = Read-EntryXml 'xl/workbook.xml'
-            if ($null -ne $wb) {
-                $wns = New-Object System.Xml.XmlNamespaceManager($wb.NameTable)
-                $wns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
-                $first = $wb.SelectSingleNode('//s:sheets/s:sheet[1]', $wns)
-                if ($null -ne $first -and $first.name) { $sheetName = $first.name }
-            }
-            $sheetEntry = $zip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/sheet*.xml' } | Sort-Object FullName | Select-Object -First 1
-            if ($null -eq $sheetEntry) { exit 0 }
-            $sr = New-Object System.IO.StreamReader($sheetEntry.Open(), [System.Text.Encoding]::UTF8)
-            try { $sxml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
-            $ns = New-Object System.Xml.XmlNamespaceManager($sxml.NameTable)
-            $ns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
-            Write-Output "TYPE=EXCEL"
-            Write-Output "SHEET=$sheetName"
-            $rowCount = 0
-            foreach ($row in $sxml.SelectNodes('//s:sheetData/s:row', $ns)) {
-                $cells = @()
-                foreach ($c in $row.SelectNodes('s:c', $ns)) {
-                    if ($cells.Count -ge 14) { break }
-                    $t = $c.GetAttribute('t')
-                    $val = ''
-                    if ($t -eq 's') {
-                        $v = $c.SelectSingleNode('s:v', $ns)
-                        if ($null -ne $v) {
-                            $idx = 0
-                            if ([int]::TryParse($v.InnerText, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
-                                $val = $shared[$idx]
-                            }
-                        }
-                    } elseif ($t -eq 'inlineStr') {
-                        $is = $c.SelectNodes('.//s:t', $ns)
-                        $val = ($is | ForEach-Object { $_.'#text' }) -join ''
-                    } else {
-                        $v = $c.SelectSingleNode('s:v', $ns)
-                        if ($null -ne $v) { $val = $v.InnerText }
-                    }
-                    $val = $val -replace "[\r\n\t]+", ' '
-                    $cells += $val
-                }
-                if ($cells.Count -gt 0) {
-                    Write-Output ($cells -join "`t")
-                    $rowCount++
-                    if ($rowCount -ge 45) { break }
-                }
-            }
-        } elseif ($ext -eq '.pptx') {
-            $slides = $zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object {
-                [int]($_.Name -replace '\D', '')
-            }
-            Write-Output "TYPE=PPT"
-            Write-Output "SLIDES=$($slides.Count)"
-            $shown = 0
-            foreach ($sl in $slides) {
-                $shown++
-                if ($shown -gt 10) { break }
-                $sr = New-Object System.IO.StreamReader($sl.Open(), [System.Text.Encoding]::UTF8)
-                try { $xml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
-                $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-                $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
-                Write-Output "--- Slide $shown ---"
-                foreach ($p in $xml.SelectNodes('//a:p', $ns)) {
-                    $ts = $p.SelectNodes('.//a:t', $ns)
-                    $line = ($ts | ForEach-Object { $_.'#text' }) -join ''
-                    if ($line.Trim().Length -gt 0) {
-                        Write-Output $line
-                    }
-                }
-            }
-        }
-    } finally {
-        $zip.Dispose()
-    }
-} catch {
-    exit 1
-}
-"#;
-        let _ = std::fs::write(&ps1_path, script);
-
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&ps1_path)
-            .env("LF_OFFICE_PATH", path)
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .output()
-            .ok()?;
-
-        if !out.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut lines = stdout.lines();
-        let kind = lines.next()?.trim();
-        match kind {
+        let clean_path = path.to_string_lossy().replace('\t', " ");
+        let lines = daemon_call(&format!("OFFICE\t{clean_path}")).ok()?;
+        let mut iter = lines.into_iter();
+        let kind = iter.next()?;
+        match kind.trim() {
             "TYPE=WORD" => {
-                let text_lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+                let text_lines: Vec<String> = iter.collect();
                 if text_lines.is_empty() {
                     None
                 } else {
@@ -806,12 +840,11 @@ try {
                 }
             }
             "TYPE=EXCEL" => {
-                let sheet = lines
+                let sheet = iter
                     .next()
-                    .and_then(|l| l.strip_prefix("SHEET="))
-                    .unwrap_or("Sheet1")
-                    .to_string();
-                let mut rows: Vec<Vec<String>> = lines
+                    .and_then(|l| l.strip_prefix("SHEET=").map(|s| s.to_string()))
+                    .unwrap_or_else(|| "Sheet1".to_string());
+                let mut rows: Vec<Vec<String>> = iter
                     .map(|l| l.split('\t').map(|c| c.to_string()).collect())
                     .collect();
                 if rows.is_empty() {
@@ -825,12 +858,11 @@ try {
                 })
             }
             "TYPE=PPT" => {
-                let slide_count = lines
+                let slide_count = iter
                     .next()
-                    .and_then(|l| l.strip_prefix("SLIDES="))
-                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .and_then(|l| l.strip_prefix("SLIDES=").and_then(|s| s.trim().parse::<usize>().ok()))
                     .unwrap_or(0);
-                let text_lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+                let text_lines: Vec<String> = iter.collect();
                 if text_lines.is_empty() {
                     None
                 } else {

@@ -1986,6 +1986,10 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
         if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape) || i.key_pressed(Key::Space)) {
             close = true;
         }
+        if !data.is_dir && vp_ctx.input(|i| i.key_pressed(Key::Enter)) {
+            open_path = Some(data.path.clone());
+            close = true;
+        }
         if vp_ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
             nav_delta = 1;
         } else if vp_ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
@@ -1997,6 +2001,12 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             }
             if vp_ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && pdf_page > 0 {
                 req_pdf_page = Some(pdf_page - 1);
+            }
+            if vp_ctx.input(|i| i.key_pressed(Key::Home)) && pdf_page != 0 {
+                req_pdf_page = Some(0);
+            }
+            if vp_ctx.input(|i| i.key_pressed(Key::End)) && pdf_page + 1 != pdf_total {
+                req_pdf_page = Some(pdf_total - 1);
             }
         }
 
