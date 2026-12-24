@@ -137,6 +137,7 @@ impl eframe::App for App {
             });
 
         // Modals / Overlays
+        render_quicklook_modal(self, ctx);
         render_palette_modal(self, ctx);
         render_search_modal(self, ctx);
         render_input_modal(self, ctx);
