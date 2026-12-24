@@ -410,10 +410,9 @@ $count = [int]$doc.PageCount
 if ($startIdx -ge $count) { $startIdx = [Math]::Max(0, $count - 1) }
 
 $folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($cacheDir)) ([Windows.Storage.StorageFolder])
-$beginIdx = [Math]::Max(0, $startIdx - 1)
-$endIdx = [Math]::Min($count - 1, $startIdx + 5)
+$endIdx = [Math]::Min($count - 1, $startIdx + 1)
 
-for ($i = $beginIdx; $i -le $endIdx; $i++) {
+for ($i = $startIdx; $i -le $endIdx; $i++) {
     $fname = "${key}_p${i}.png"
     $full = [System.IO.Path]::Combine($cacheDir, $fname)
     if (Test-Path -LiteralPath $full) { continue }

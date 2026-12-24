@@ -197,6 +197,7 @@ pub struct PreviewState {
     pub pdf_total_pages: usize,
     pub pdf_loading: bool,
     pub pdf_error: Option<String>,
+    pub pdf_last_path: Option<PathBuf>,
     pub pdf_texture: Option<(PathBuf, usize, eframe::egui::TextureHandle)>,
 }
 
@@ -691,17 +692,6 @@ impl App {
         self.quicklook_open = !self.quicklook_open;
         if self.quicklook_open {
             self.request_preview_if_enabled();
-            if let Some(entry) = self.active_tab().selected_entry() {
-                let is_pdf = entry
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-                if is_pdf {
-                    self.request_pdf_page(0);
-                }
-            }
         }
     }
 
@@ -713,7 +703,8 @@ impl App {
         self.preview.pdf_page = page_index;
         self.preview.pdf_loading = true;
         self.preview.pdf_error = None;
-        let generation = self.worker.request_pdf_page(path, page_index, 1024);
+        self.preview.pdf_last_path = Some(path.clone());
+        let generation = self.worker.request_pdf_page(path, page_index, 840);
         self.preview.pdf_last_gen = generation;
     }
 
@@ -728,23 +719,20 @@ impl App {
                 .and_then(|e| e.to_str())
                 .map(|s| s.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
-            let same_pdf = self
-                .preview
-                .pdf_texture
-                .as_ref()
-                .map(|(p, _, _)| p == &path)
-                .unwrap_or(false);
+            let same_pdf = self.preview.pdf_last_path.as_ref() == Some(&path);
             if !same_pdf {
                 self.preview.pdf_page = 0;
                 self.preview.pdf_total_pages = 0;
                 self.preview.pdf_texture = None;
                 self.preview.pdf_loading = false;
                 self.preview.pdf_error = None;
+                self.preview.pdf_last_path = None;
             }
             let generation = self.worker.request_preview(path, 64 * 1024);
             self.preview.loading = true;
             self.preview.last_gen = generation;
-            if is_pdf && !same_pdf {
+            // Only spawn PowerShell PDF renderer when Quick Look is actually open (never on passive folder browsing).
+            if self.quicklook_open && is_pdf && !same_pdf {
                 self.request_pdf_page(0);
             }
         } else {
@@ -754,6 +742,7 @@ impl App {
             self.preview.loading = false;
             self.preview.pdf_loading = false;
             self.preview.pdf_error = None;
+            self.preview.pdf_last_path = None;
         }
     }
 

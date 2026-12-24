@@ -146,11 +146,11 @@ impl eframe::App for App {
 
         // Adaptive repaint: 0% idle CPU unless worker/toast is active
         if self.is_busy() {
-            ctx.request_repaint_after(Duration::from_millis(32));
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else if dirty {
             ctx.request_repaint();
         } else if self.status.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
 }
@@ -195,21 +195,11 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
             if i.key_pressed(Key::ArrowDown) {
                 app.active_tab_mut().move_selection(1);
                 app.request_preview_if_enabled();
-                if let Some(e) = app.active_tab().selected_entry() {
-                    if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
-                        app.request_pdf_page(0);
-                    }
-                }
                 return;
             }
             if i.key_pressed(Key::ArrowUp) {
                 app.active_tab_mut().move_selection(-1);
                 app.request_preview_if_enabled();
-                if let Some(e) = app.active_tab().selected_entry() {
-                    if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
-                        app.request_pdf_page(0);
-                    }
-                }
                 return;
             }
             if i.key_pressed(Key::Space) {
@@ -1120,9 +1110,6 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                     "preview" => {
                         app.quicklook_open = true;
                         app.request_preview_if_enabled();
-                        if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
-                            app.request_pdf_page(0);
-                        }
                     }
                     "terminal" => {
                         let target_dir = if e.is_dir { e.path } else { app.active_tab().path.clone() };

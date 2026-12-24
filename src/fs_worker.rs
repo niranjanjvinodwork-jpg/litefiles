@@ -584,11 +584,11 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         .unwrap_or_default();
 
     // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP)
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") && size <= 32 * 1024 * 1024 {
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") && size <= 16 * 1024 * 1024 {
         if let Ok(img) = image::open(path) {
             let orig_w = img.width();
             let orig_h = img.height();
-            let thumb = img.thumbnail(480, 480).to_rgba8();
+            let thumb = img.thumbnail(420, 420).to_rgba8();
             let thumb_w = thumb.width() as usize;
             let thumb_h = thumb.height() as usize;
             return PreviewData {
@@ -779,8 +779,8 @@ fn inspect_pdf(path: &Path) -> Option<(String, usize)> {
         .collect();
     let version = if version.is_empty() { "1.x".to_string() } else { version };
 
-    // Fast scan up to 4 MB for page count estimate
-    let cap = 4 * 1024 * 1024usize;
+    // Fast scan up to 256 KB for page count estimate (keeps RAM tiny)
+    let cap = 256 * 1024usize;
     let mut data = Vec::new();
     f.seek(SeekFrom::Start(0)).ok()?;
     let _ = f.take(cap as u64).read_to_end(&mut data);
