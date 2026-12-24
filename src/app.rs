@@ -199,6 +199,7 @@ pub struct PreviewState {
     pub pdf_error: Option<String>,
     pub pdf_last_path: Option<PathBuf>,
     pub pdf_texture: Option<(PathBuf, usize, eframe::egui::TextureHandle)>,
+    pub cache: std::collections::VecDeque<PreviewData>,
 }
 
 #[derive(Debug, Clone)]
@@ -737,9 +738,17 @@ impl App {
                 self.preview.pdf_last_path = None;
             }
             if !already_loaded {
-                let generation = self.worker.request_preview(path, 64 * 1024);
-                self.preview.loading = true;
-                self.preview.last_gen = generation;
+                if let Some(pos) = self.preview.cache.iter().position(|d| d.path == path) {
+                    if let Some(cached) = self.preview.cache.remove(pos) {
+                        self.preview.data = Some(cached.clone());
+                        self.preview.cache.push_front(cached);
+                        self.preview.loading = false;
+                    }
+                } else {
+                    let generation = self.worker.request_preview(path, 64 * 1024);
+                    self.preview.loading = true;
+                    self.preview.last_gen = generation;
+                }
             }
             // Only spawn PowerShell PDF renderer when Quick Look is actually open (never on passive folder browsing).
             if self.quicklook_open && is_pdf && !same_pdf {
@@ -795,6 +804,20 @@ impl App {
                 WorkerResponse::PreviewLoaded { generation, data } => {
                     if self.preview.last_gen == generation {
                         self.preview.loading = false;
+                        let cacheable = !matches!(
+                            &data.kind,
+                            crate::fs_worker::PreviewKind::Error(_)
+                                | crate::fs_worker::PreviewKind::Pdf { thumb: None, .. }
+                        );
+                        if cacheable {
+                            if let Some(pos) = self.preview.cache.iter().position(|d| d.path == data.path) {
+                                self.preview.cache.remove(pos);
+                            }
+                            self.preview.cache.push_front(data.clone());
+                            while self.preview.cache.len() > 12 {
+                                self.preview.cache.pop_back();
+                            }
+                        }
                         self.preview.data = Some(data);
                     }
                 }

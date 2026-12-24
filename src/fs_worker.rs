@@ -53,7 +53,7 @@ pub enum WorkerRequest {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PreviewKind {
     Image {
         orig_w: u32,
@@ -95,7 +95,7 @@ pub enum PreviewKind {
     Error(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreviewData {
     pub path: PathBuf,
     pub kind: PreviewKind,
@@ -262,7 +262,11 @@ impl FsWorker {
         thread::Builder::new()
             .name("litefiles-preview".to_string())
             .spawn(move || {
-                while let Ok(req) = prev_rx.recv() {
+                while let Ok(mut req) = prev_rx.recv() {
+                    // Drain any newer queued preview requests so fast arrow-key scrolling stays instant.
+                    while let Ok(newer) = prev_rx.try_recv() {
+                        req = newer;
+                    }
                     if let WorkerRequest::LoadPreview {
                         generation,
                         path,
@@ -585,13 +589,11 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         .unwrap_or_default();
 
     // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP)
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") && size <= 16 * 1024 * 1024 {
-        if let Ok(img) = image::open(path) {
-            let orig_w = img.width();
-            let orig_h = img.height();
-            let thumb = img.thumbnail(420, 420).to_rgba8();
-            let thumb_w = thumb.width() as usize;
-            let thumb_h = thumb.height() as usize;
+    // Prefer Windows Explorer's pre-cached thumbnail (1-5 ms) over full-res decode (250-600 ms).
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+        let dims = image::image_dimensions(path).ok();
+        if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 420) {
+            let (orig_w, orig_h) = dims.unwrap_or((thumb_w as u32, thumb_h as u32));
             return PreviewData {
                 path: path.to_path_buf(),
                 kind: PreviewKind::Image {
@@ -599,7 +601,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                     orig_h,
                     thumb_w,
                     thumb_h,
-                    rgba: thumb.into_raw(),
+                    rgba,
                 },
                 is_dir: false,
                 is_symlink,
@@ -607,6 +609,32 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                 modified,
                 mode,
             };
+        }
+        if size <= 16 * 1024 * 1024 {
+            if let Ok(img) = image::open(path) {
+                let orig_w = img.width();
+                let orig_h = img.height();
+                let thumb = img
+                    .resize(420, 420, image::imageops::FilterType::Triangle)
+                    .to_rgba8();
+                let thumb_w = thumb.width() as usize;
+                let thumb_h = thumb.height() as usize;
+                return PreviewData {
+                    path: path.to_path_buf(),
+                    kind: PreviewKind::Image {
+                        orig_w,
+                        orig_h,
+                        thumb_w,
+                        thumb_h,
+                        rgba: thumb.into_raw(),
+                    },
+                    is_dir: false,
+                    is_symlink,
+                    size,
+                    modified,
+                    mode,
+                };
+            }
         }
     }
 
@@ -616,7 +644,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         "zip" | "docx" | "xlsx" | "pptx" | "jar" | "apk" | "epub" | "cbz"
     ) {
         let thumb = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "epub" | "cbz") {
-            crate::win_shell::get_shell_thumbnail(path, 512)
+            crate::win_shell::get_shell_thumbnail(path, 384)
         } else {
             None
         };
@@ -633,12 +661,13 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 3. PDF header (real rendered pages load on dedicated litefiles-pdf thread via Windows.Data.Pdf)
+    // 3. PDF header (instant cached page 1 if previously rendered; live pages load on litefiles-pdf)
     if ext == "pdf" {
         if let Some((version, approx_pages)) = inspect_pdf(path) {
+            let thumb = crate::win_shell::get_cached_pdf_page0(path);
             return PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::Pdf { version, approx_pages, thumb: None },
+                kind: PreviewKind::Pdf { version, approx_pages, thumb },
                 is_dir: false,
                 is_symlink,
                 size,
@@ -673,7 +702,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
 
     let kind = if is_binary {
         let magic_desc = describe_magic(&buf, &ext).to_string();
-        if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 512) {
+        if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 384) {
             PreviewKind::ShellPreview {
                 thumb_w,
                 thumb_h,

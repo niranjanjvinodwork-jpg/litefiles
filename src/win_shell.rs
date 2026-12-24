@@ -79,7 +79,6 @@ mod imp {
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
-        fn CoUninitialize();
     }
 
     #[link(name = "shell32")]
@@ -192,16 +191,24 @@ mod imp {
         if label.is_empty() { None } else { Some(label) }
     }
 
+    /// Ensure COM STA is initialized once per thread (avoids costly init/teardown per preview).
+    fn ensure_com_init() {
+        thread_local! {
+            static COM_INIT: bool = unsafe {
+                CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) >= 0
+            };
+        }
+        COM_INIT.with(|_| {});
+    }
+
     /// Extract a real native Windows Shell thumbnail/preview (PDF cover, DOCX/PPTX/XLSX,
     /// video frame, image, etc.) as RGBA bytes.
     pub fn get_shell_thumbnail(path: &Path, max_dim: i32) -> Option<(usize, usize, Vec<u8>)> {
         let path_str = path.to_str()?;
         let wide_path = to_wide(path_str);
+        ensure_com_init();
 
         unsafe {
-            let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
-            let need_uninit = hr_co >= 0; // S_OK or S_FALSE
-
             let mut raw_factory: *mut c_void = std::ptr::null_mut();
             let hr = SHCreateItemFromParsingName(
                 wide_path.as_ptr(),
@@ -210,9 +217,6 @@ mod imp {
                 &mut raw_factory,
             );
             if hr < 0 || raw_factory.is_null() {
-                if need_uninit {
-                    CoUninitialize();
-                }
                 return None;
             }
 
@@ -284,9 +288,6 @@ mod imp {
             }
 
             ((*vtbl).release)(raw_factory);
-            if need_uninit {
-                CoUninitialize();
-            }
             result
         }
     }
@@ -342,6 +343,18 @@ mod imp {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
         h
+    }
+
+    /// Instant disk-cache lookup for page 1 of a previously rendered PDF (zero PowerShell spawn).
+    pub fn get_cached_pdf_page0(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        let cache_dir = std::env::temp_dir().join("litefiles_pdf_cache");
+        let page_file = cache_dir.join(format!("{}_p0.png", hash_path(path)));
+        if !page_file.is_file() {
+            return None;
+        }
+        let img = image::open(&page_file).ok()?;
+        let rgba = img.to_rgba8();
+        Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
     }
 
     /// Render a single exact page of any PDF using Windows 11's built-in WinRT
@@ -620,9 +633,15 @@ try {
 
 #[cfg(windows)]
 pub use imp::{
-    get_drive_label, get_shell_thumbnail, get_system_icon, open_in_terminal,
+    get_cached_pdf_page0, get_drive_label, get_shell_thumbnail, get_system_icon, open_in_terminal,
     read_explorer_quick_access, render_pdf_page, reveal_in_explorer,
 };
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn get_cached_pdf_page0(_path: &std::path::Path) -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
