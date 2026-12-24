@@ -138,6 +138,7 @@ impl eframe::App for App {
 
         // Modals / Overlays
         render_quicklook_modal(self, ctx);
+        render_properties_modal(self, ctx);
         render_palette_modal(self, ctx);
         render_search_modal(self, ctx);
         render_input_modal(self, ctx);
@@ -160,7 +161,9 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
 
     ctx.input(|i| {
         if i.key_pressed(Key::Escape) {
-            if app.quicklook_open {
+            if app.properties.is_some() {
+                app.properties = None;
+            } else if app.quicklook_open {
                 app.quicklook_open = false;
             } else if app.palette_open {
                 app.palette_open = false;
@@ -170,6 +173,8 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
                 app.confirm = None;
             } else if app.search.active {
                 app.search.active = false;
+            } else {
+                app.multi_selected.clear();
             }
             return;
         }
@@ -267,6 +272,10 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
         } else if i.key_pressed(Key::ArrowUp) {
             app.active_tab_mut().move_selection(-1);
             app.request_preview_if_enabled();
+        } else if i.modifiers.command && i.key_pressed(Key::A) {
+            app.select_all();
+        } else if i.modifiers.alt && i.key_pressed(Key::Enter) {
+            app.execute_command("properties");
         } else if i.key_pressed(Key::Enter) {
             if let Some(e) = app.active_tab().selected_entry().cloned() {
                 app.open_entry(&e);
@@ -923,12 +932,12 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                         );
                                     }
 
-                                    // Vector icon
+                                    // Native Windows 11 Explorer icon (cached per extension, refined fallback)
                                     let icon_rect = Rect::from_center_size(
                                         Pos2::new(rect.left() + 14.0, rect.center().y),
-                                        Vec2::new(15.0, 14.0),
+                                        Vec2::new(16.0, 16.0),
                                     );
-                                    draw_entry_icon(ui.painter(), icon_rect, entry);
+                                    draw_entry_icon_cached(ui, &mut app.sys_icons, icon_rect, entry);
 
                                     let name_color = if entry.is_hidden {
                                         TEXT_MUTED
@@ -938,7 +947,7 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                         TEXT_PRIMARY
                                     };
                                     let font = FontId::proportional(12.5);
-                                    let mut x = rect.left() + 28.0;
+                                    let mut x = rect.left() + 30.0;
 
                                     let name_clip = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(name_w, row_h));
                                     ui.painter().with_clip_rect(name_clip).text(
@@ -990,8 +999,16 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                         ctx_action = Some(("open", entry.clone()));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Preview (Space)").clicked() {
+                                    if ui.button("Quick Look (Space)").clicked() {
                                         ctx_action = Some(("preview", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open in Terminal").clicked() {
+                                        ctx_action = Some(("terminal", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Reveal in Explorer").clicked() {
+                                        ctx_action = Some(("reveal", entry.clone()));
                                         ui.close_menu();
                                     }
                                     ui.separator();
@@ -1014,6 +1031,10 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                     }
                                     if ui.button("Copy path").clicked() {
                                         ui.ctx().copy_text(entry.path.to_string_lossy().into_owned());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Properties (Alt+Enter)").clicked() {
+                                        ctx_action = Some(("properties", entry.clone()));
                                         ui.close_menu();
                                     }
                                     if ui.button(RichText::new("Delete").color(ERR_RED)).clicked() {
@@ -1097,9 +1118,18 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                 match action {
                     "open" => app.open_entry(&e),
                     "preview" => {
-                        app.preview.enabled = true;
+                        app.quicklook_open = true;
                         app.request_preview_if_enabled();
+                        if e.path.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
+                            app.request_pdf_page(0);
+                        }
                     }
+                    "terminal" => {
+                        let target_dir = if e.is_dir { e.path } else { app.active_tab().path.clone() };
+                        crate::win_shell::open_in_terminal(&target_dir);
+                    }
+                    "reveal" => crate::win_shell::reveal_in_explorer(&e.path),
+                    "properties" => app.open_properties_for(&e),
                     "copy" => app.yank_path(e.path, ClipboardMode::Copy),
                     "cut" => app.yank_path(e.path, ClipboardMode::Cut),
                     "paste" => app.paste_clipboard(),
@@ -1123,6 +1153,49 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                 }
             }
         });
+}
+
+fn draw_entry_icon_cached(
+    ui: &egui::Ui,
+    cache: &mut std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    rect: Rect,
+    entry: &DirEntryItem,
+) {
+    let key = if entry.is_dir {
+        "__dir__".to_string()
+    } else {
+        entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+
+    if !cache.contains_key(&key) {
+        let tex = crate::win_shell::get_system_icon(&key, entry.is_dir).map(|(w, h, rgba)| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            ui.ctx()
+                .load_texture(format!("sys_icon_{key}"), img, egui::TextureOptions::LINEAR)
+        });
+        cache.insert(key.clone(), tex);
+    }
+
+    if let Some(Some(tex)) = cache.get(&key) {
+        let tint = if entry.is_hidden {
+            Color32::from_white_alpha(150)
+        } else {
+            Color32::WHITE
+        };
+        ui.painter().image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        draw_entry_icon(ui.painter(), rect, entry);
+    }
 }
 
 fn draw_entry_icon(painter: &Painter, rect: Rect, entry: &DirEntryItem) {
@@ -1814,6 +1887,80 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
     }
     if close {
         app.quicklook_open = false;
+    }
+}
+
+fn render_properties_modal(app: &mut App, ctx: &egui::Context) {
+    let Some(info) = app.properties.clone() else {
+        return;
+    };
+    let mut close = false;
+    egui::Window::new(format!("Properties — {}", info.name))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(420.0, 260.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("props_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Name:").color(TEXT_MUTED));
+                    ui.label(RichText::new(&info.name).strong());
+                    ui.end_row();
+
+                    ui.label(RichText::new("Type:").color(TEXT_MUTED));
+                    ui.label(&info.type_label);
+                    ui.end_row();
+
+                    ui.label(RichText::new("Location:").color(TEXT_MUTED));
+                    ui.label(info.path.display().to_string());
+                    ui.end_row();
+
+                    if !info.is_dir {
+                        ui.label(RichText::new("Size:").color(TEXT_MUTED));
+                        ui.label(format!("{} ({} bytes)", format_size(info.size), info.size));
+                        ui.end_row();
+                    }
+
+                    ui.label(RichText::new("Created:").color(TEXT_MUTED));
+                    ui.label(format_time(info.created));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Modified:").color(TEXT_MUTED));
+                    ui.label(format_time(info.modified));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Accessed:").color(TEXT_MUTED));
+                    ui.label(format_time(info.accessed));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Attributes:").color(TEXT_MUTED));
+                    let perms = format_mode(info.mode, info.is_dir, info.is_symlink);
+                    let ro = if info.readonly { " (Read-only)" } else { "" };
+                    ui.label(format!("{perms}{ro}"));
+                    ui.end_row();
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Copy path").clicked() {
+                    ui.ctx().copy_text(info.path.to_string_lossy().into_owned());
+                }
+                if ui.button("Reveal in Explorer").clicked() {
+                    crate::win_shell::reveal_in_explorer(&info.path);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+    if close {
+        app.properties = None;
     }
 }
 

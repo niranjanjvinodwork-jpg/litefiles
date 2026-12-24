@@ -142,31 +142,37 @@ pub enum WorkerResponse {
 }
 
 pub struct FsWorker {
-    tx: Sender<WorkerRequest>,
+    tx_io: Sender<WorkerRequest>,
+    tx_preview: Sender<WorkerRequest>,
+    tx_pdf: Sender<WorkerRequest>,
     rx: Receiver<WorkerResponse>,
     pub dir_gen: [Arc<AtomicU64>; 2],
     pub preview_gen: Arc<AtomicU64>,
+    pub pdf_gen: Arc<AtomicU64>,
     pub search_gen: Arc<AtomicU64>,
 }
 
 impl FsWorker {
     pub fn spawn() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
+        let (io_tx, io_rx) = mpsc::channel::<WorkerRequest>();
+        let (prev_tx, prev_rx) = mpsc::channel::<WorkerRequest>();
+        let (pdf_tx, pdf_rx) = mpsc::channel::<WorkerRequest>();
         let (res_tx, res_rx) = mpsc::channel::<WorkerResponse>();
 
         let dir_gen = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
         let preview_gen = Arc::new(AtomicU64::new(0));
+        let pdf_gen = Arc::new(AtomicU64::new(0));
         let search_gen = Arc::new(AtomicU64::new(0));
 
+        // Thread 1: Fast directory listing, recursive search & Explorer Quick Access
         let dg0 = Arc::clone(&dir_gen[0]);
         let dg1 = Arc::clone(&dir_gen[1]);
-        let pg = Arc::clone(&preview_gen);
         let sg = Arc::clone(&search_gen);
-
+        let io_res_tx = res_tx.clone();
         thread::Builder::new()
             .name("litefiles-io".to_string())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
+                while let Ok(req) = io_rx.recv() {
                     match req {
                         WorkerRequest::LoadDir {
                             pane,
@@ -193,7 +199,7 @@ impl FsWorker {
                                 continue;
                             }
                             let elapsed_ms = start.elapsed().as_millis() as u64;
-                            let _ = res_tx.send(WorkerResponse::DirLoaded {
+                            let _ = io_res_tx.send(WorkerResponse::DirLoaded {
                                 pane,
                                 tab,
                                 generation,
@@ -201,20 +207,6 @@ impl FsWorker {
                                 entries,
                                 elapsed_ms,
                             });
-                        }
-                        WorkerRequest::LoadPreview {
-                            generation,
-                            path,
-                            max_bytes,
-                        } => {
-                            if pg.load(AtomicOrdering::Relaxed) != generation {
-                                continue;
-                            }
-                            let data = read_preview(&path, max_bytes);
-                            if pg.load(AtomicOrdering::Relaxed) != generation {
-                                continue;
-                            }
-                            let _ = res_tx.send(WorkerResponse::PreviewLoaded { generation, data });
                         }
                         WorkerRequest::SearchRecursive {
                             generation,
@@ -239,7 +231,7 @@ impl FsWorker {
                                 continue;
                             }
                             let elapsed_ms = start.elapsed().as_millis() as u64;
-                            let _ = res_tx.send(WorkerResponse::SearchFinished {
+                            let _ = io_res_tx.send(WorkerResponse::SearchFinished {
                                 generation,
                                 root,
                                 query,
@@ -250,54 +242,95 @@ impl FsWorker {
                         }
                         WorkerRequest::LoadExplorerQuickAccess => {
                             let items = crate::win_shell::read_explorer_quick_access();
-                            let _ = res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
+                            let _ = io_res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
                         }
-                        WorkerRequest::LoadPdfPage {
-                            generation,
-                            path,
-                            page_index,
-                            max_width,
-                        } => {
-                            if pg.load(AtomicOrdering::Relaxed) != generation {
-                                continue;
-                            }
-                            if let Some((total_pages, thumb_w, thumb_h, rgba)) =
-                                crate::win_shell::render_pdf_page(&path, page_index, max_width)
-                            {
-                                if pg.load(AtomicOrdering::Relaxed) == generation {
-                                    let _ = res_tx.send(WorkerResponse::PdfPageLoaded {
-                                        generation,
-                                        path,
-                                        page_index,
-                                        total_pages,
-                                        thumb_w,
-                                        thumb_h,
-                                        rgba,
-                                    });
-                                }
-                            }
-                        }
+                        _ => {}
                     }
                 }
             })
             .expect("failed to spawn IO worker thread");
 
+        // Thread 2: Instant preview thread (Shell thumbnail / image / text / ZIP / hex)
+        let pg = Arc::clone(&preview_gen);
+        let prev_res_tx = res_tx.clone();
+        thread::Builder::new()
+            .name("litefiles-preview".to_string())
+            .spawn(move || {
+                while let Ok(req) = prev_rx.recv() {
+                    if let WorkerRequest::LoadPreview {
+                        generation,
+                        path,
+                        max_bytes,
+                    } = req
+                    {
+                        if pg.load(AtomicOrdering::Relaxed) != generation {
+                            continue;
+                        }
+                        let data = read_preview(&path, max_bytes);
+                        if pg.load(AtomicOrdering::Relaxed) != generation {
+                            continue;
+                        }
+                        let _ = prev_res_tx.send(WorkerResponse::PreviewLoaded { generation, data });
+                    }
+                }
+            })
+            .expect("failed to spawn preview worker thread");
+
+        // Thread 3: Dedicated PDF multi-page renderer (never stalls folder/file previews)
+        let pdf_g = Arc::clone(&pdf_gen);
+        thread::Builder::new()
+            .name("litefiles-pdf".to_string())
+            .spawn(move || {
+                while let Ok(req) = pdf_rx.recv() {
+                    if let WorkerRequest::LoadPdfPage {
+                        generation,
+                        path,
+                        page_index,
+                        max_width,
+                    } = req
+                    {
+                        if pdf_g.load(AtomicOrdering::Relaxed) != generation {
+                            continue;
+                        }
+                        if let Some((total_pages, thumb_w, thumb_h, rgba)) =
+                            crate::win_shell::render_pdf_page(&path, page_index, max_width)
+                        {
+                            if pdf_g.load(AtomicOrdering::Relaxed) == generation {
+                                let _ = res_tx.send(WorkerResponse::PdfPageLoaded {
+                                    generation,
+                                    path,
+                                    page_index,
+                                    total_pages,
+                                    thumb_w,
+                                    thumb_h,
+                                    rgba,
+                                });
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn PDF worker thread");
+
         Self {
-            tx: req_tx,
+            tx_io: io_tx,
+            tx_preview: prev_tx,
+            tx_pdf: pdf_tx,
             rx: res_rx,
             dir_gen,
             preview_gen,
+            pdf_gen,
             search_gen,
         }
     }
 
     pub fn request_explorer_quick_access(&self) {
-        let _ = self.tx.send(WorkerRequest::LoadExplorerQuickAccess);
+        let _ = self.tx_io.send(WorkerRequest::LoadExplorerQuickAccess);
     }
 
     pub fn request_pdf_page(&self, path: PathBuf, page_index: usize, max_width: u32) -> u64 {
-        let generation = self.preview_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let _ = self.tx.send(WorkerRequest::LoadPdfPage {
+        let generation = self.pdf_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let _ = self.tx_pdf.send(WorkerRequest::LoadPdfPage {
             generation,
             path,
             page_index,
@@ -316,7 +349,7 @@ impl FsWorker {
         sort_desc: bool,
     ) -> u64 {
         let generation = self.dir_gen[pane].fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let _ = self.tx.send(WorkerRequest::LoadDir {
+        let _ = self.tx_io.send(WorkerRequest::LoadDir {
             pane,
             tab,
             generation,
@@ -330,7 +363,7 @@ impl FsWorker {
 
     pub fn request_preview(&self, path: PathBuf, max_bytes: usize) -> u64 {
         let generation = self.preview_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let _ = self.tx.send(WorkerRequest::LoadPreview {
+        let _ = self.tx_preview.send(WorkerRequest::LoadPreview {
             generation,
             path,
             max_bytes,
@@ -340,7 +373,7 @@ impl FsWorker {
 
     pub fn request_search(&self, root: PathBuf, query: String, show_hidden: bool) -> u64 {
         let generation = self.search_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let _ = self.tx.send(WorkerRequest::SearchRecursive {
+        let _ = self.tx_io.send(WorkerRequest::SearchRecursive {
             generation,
             root,
             query,

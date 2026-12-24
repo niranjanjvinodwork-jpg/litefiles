@@ -90,7 +90,44 @@ mod imp {
             riid: *const Guid,
             ppv: *mut *mut c_void,
         ) -> i32;
+        fn SHGetFileInfoW(
+            psz_path: *const u16,
+            dw_file_attributes: u32,
+            psfi: *mut ShFileInfoW,
+            cb_file_info: u32,
+            u_flags: u32,
+        ) -> usize;
     }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetIconInfo(hicon: *mut c_void, piconinfo: *mut IconInfo) -> i32;
+        fn DestroyIcon(hicon: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct ShFileInfoW {
+        hicon: *mut c_void,
+        i_icon: i32,
+        dw_attributes: u32,
+        sz_display_name: [u16; 260],
+        sz_type_name: [u16; 80],
+    }
+
+    #[repr(C)]
+    struct IconInfo {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
+
+    const SHGFI_ICON: u32 = 0x0000_0100;
+    const SHGFI_SMALLICON: u32 = 0x0000_0001;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
@@ -427,10 +464,133 @@ Write-Output "PAGES=$count"
         let rgba = img.to_rgba8();
         Some((total_pages, rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
     }
+
+    /// Return the exact native Windows 11 File Explorer small icon (RGBA) for a file extension or folder.
+    /// Uses `SHGFI_USEFILEATTRIBUTES` so it runs in < 0.5 ms without touching disk!
+    pub fn get_system_icon(ext: &str, is_dir: bool) -> Option<(usize, usize, Vec<u8>)> {
+        let dummy = if is_dir {
+            "folder".to_string()
+        } else if ext.is_empty() {
+            "file".to_string()
+        } else {
+            format!("file.{ext}")
+        };
+        let wide = to_wide(&dummy);
+        let attrs = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+
+        unsafe {
+            let mut shfi = ShFileInfoW {
+                hicon: std::ptr::null_mut(),
+                i_icon: 0,
+                dw_attributes: 0,
+                sz_display_name: [0; 260],
+                sz_type_name: [0; 80],
+            };
+            let ret = SHGetFileInfoW(
+                wide.as_ptr(),
+                attrs,
+                &mut shfi,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if ret == 0 || shfi.hicon.is_null() {
+                return None;
+            }
+
+            let mut icon_info = IconInfo {
+                f_icon: 0,
+                x_hotspot: 0,
+                y_hotspot: 0,
+                hbm_mask: std::ptr::null_mut(),
+                hbm_color: std::ptr::null_mut(),
+            };
+            let mut result: Option<(usize, usize, Vec<u8>)> = None;
+
+            if GetIconInfo(shfi.hicon, &mut icon_info) != 0 && !icon_info.hbm_color.is_null() {
+                let hdc = GetDC(std::ptr::null_mut());
+                if !hdc.is_null() {
+                    let mut bmi = BitmapInfo {
+                        bmi_header: BitmapInfoHeader {
+                            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                            bi_width: 0,
+                            bi_height: 0,
+                            bi_planes: 0,
+                            bi_bit_count: 0,
+                            bi_compression: 0,
+                            bi_size_image: 0,
+                            bi_x_pels_per_meter: 0,
+                            bi_y_pels_per_meter: 0,
+                            bi_clr_used: 0,
+                            bi_clr_important: 0,
+                        },
+                        bmi_colors: [0],
+                    };
+                    if GetDIBits(hdc, icon_info.hbm_color, 0, 0, std::ptr::null_mut(), &mut bmi, DIB_RGB_COLORS) != 0 {
+                        let w = bmi.bmi_header.bi_width.unsigned_abs() as usize;
+                        let h = bmi.bmi_header.bi_height.unsigned_abs() as usize;
+                        if w > 0 && h > 0 && w <= 128 && h <= 128 {
+                            bmi.bmi_header.bi_height = -(h as i32);
+                            bmi.bmi_header.bi_planes = 1;
+                            bmi.bmi_header.bi_bit_count = 32;
+                            bmi.bmi_header.bi_compression = BI_RGB;
+                            let mut bgra = vec![0u8; w * h * 4];
+                            if GetDIBits(
+                                hdc,
+                                icon_info.hbm_color,
+                                0,
+                                h as u32,
+                                bgra.as_mut_ptr() as *mut c_void,
+                                &mut bmi,
+                                DIB_RGB_COLORS,
+                            ) != 0
+                            {
+                                let all_zero = bgra.chunks_exact(4).all(|p| p[3] == 0);
+                                for px in bgra.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                    if all_zero {
+                                        px[3] = 255;
+                                    }
+                                }
+                                result = Some((w, h, bgra));
+                            }
+                        }
+                    }
+                    ReleaseDC(std::ptr::null_mut(), hdc);
+                }
+            }
+
+            if !icon_info.hbm_color.is_null() {
+                DeleteObject(icon_info.hbm_color);
+            }
+            if !icon_info.hbm_mask.is_null() {
+                DeleteObject(icon_info.hbm_mask);
+            }
+            DestroyIcon(shfi.hicon);
+            result
+        }
+    }
+
+    pub fn open_in_terminal(dir: &Path) {
+        let wt = Command::new("wt.exe").arg("-d").arg(dir).spawn();
+        if wt.is_err() {
+            let _ = Command::new("powershell.exe")
+                .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", dir.display())])
+                .spawn();
+        }
+    }
+
+    pub fn reveal_in_explorer(path: &Path) {
+        let _ = Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{get_drive_label, get_shell_thumbnail, read_explorer_quick_access, render_pdf_page};
+pub use imp::{
+    get_drive_label, get_shell_thumbnail, get_system_icon, open_in_terminal,
+    read_explorer_quick_access, render_pdf_page, reveal_in_explorer,
+};
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
@@ -458,4 +618,24 @@ pub fn render_pdf_page(
     _max_width: u32,
 ) -> Option<(usize, usize, usize, Vec<u8>)> {
     None
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn get_system_icon(_ext: &str, _is_dir: bool) -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn open_in_terminal(dir: &std::path::Path) {
+    let _ = std::process::Command::new("x-terminal-emulator")
+        .current_dir(dir)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+    }
 }

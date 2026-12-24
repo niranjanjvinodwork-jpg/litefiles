@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -189,12 +190,28 @@ pub struct PreviewState {
     pub enabled: bool,
     pub loading: bool,
     pub last_gen: u64,
+    pub pdf_last_gen: u64,
     pub data: Option<PreviewData>,
     pub texture: Option<(PathBuf, eframe::egui::TextureHandle)>,
     pub pdf_page: usize,
     pub pdf_total_pages: usize,
     pub pdf_loading: bool,
     pub pdf_texture: Option<(PathBuf, usize, eframe::egui::TextureHandle)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropertiesInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub type_label: String,
+    pub size: u64,
+    pub created: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
+    pub accessed: Option<std::time::SystemTime>,
+    pub readonly: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub mode: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +236,7 @@ pub struct QuickItem {
     pub label: String,
     pub path: PathBuf,
     pub icon: QuickIcon,
+    #[allow(dead_code)]
     pub pinned: bool,
 }
 
@@ -233,9 +251,13 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "new_tab", label: "New tab", shortcut: "Ctrl+T" },
     PaletteCommand { id: "close_tab", label: "Close tab", shortcut: "Ctrl+W" },
     PaletteCommand { id: "toggle_dual", label: "Toggle dual pane", shortcut: "F2 / Ctrl+\\" },
-    PaletteCommand { id: "toggle_preview", label: "Toggle DirectLook preview", shortcut: "Space" },
+    PaletteCommand { id: "toggle_preview", label: "Toggle Preview panel", shortcut: "" },
     PaletteCommand { id: "toggle_view", label: "Toggle Details / Grid view", shortcut: "Ctrl+Shift+V" },
     PaletteCommand { id: "toggle_hidden", label: "Toggle hidden files", shortcut: "." },
+    PaletteCommand { id: "select_all", label: "Select all items", shortcut: "Ctrl+A" },
+    PaletteCommand { id: "open_terminal", label: "Open folder in Terminal", shortcut: "" },
+    PaletteCommand { id: "reveal_explorer", label: "Reveal in Windows Explorer", shortcut: "" },
+    PaletteCommand { id: "properties", label: "Properties", shortcut: "Alt+Enter" },
     PaletteCommand { id: "sort_name", label: "Sort by Name", shortcut: "" },
     PaletteCommand { id: "sort_size", label: "Sort by Size", shortcut: "" },
     PaletteCommand { id: "sort_modified", label: "Sort by Date Modified", shortcut: "" },
@@ -243,11 +265,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "search", label: "Search subfolders recursively", shortcut: "Ctrl+F" },
     PaletteCommand { id: "new_file", label: "New file", shortcut: "Ctrl+N" },
     PaletteCommand { id: "new_dir", label: "New folder", shortcut: "Ctrl+Shift+N" },
-    PaletteCommand { id: "rename", label: "Rename selected item", shortcut: "F2 / R" },
+    PaletteCommand { id: "rename", label: "Rename selected item", shortcut: "" },
     PaletteCommand { id: "copy_other", label: "Copy to other pane", shortcut: "F5" },
     PaletteCommand { id: "move_other", label: "Move to other pane", shortcut: "F6" },
     PaletteCommand { id: "undo", label: "Undo last action", shortcut: "Ctrl+Z" },
-    PaletteCommand { id: "delete", label: "Delete selected item", shortcut: "Delete" },
+    PaletteCommand { id: "delete", label: "Delete selected item(s)", shortcut: "Delete" },
     PaletteCommand { id: "refresh", label: "Refresh current folder", shortcut: "Ctrl+R" },
 ];
 
@@ -264,6 +286,10 @@ pub struct App {
     pub undo_stack: Vec<UndoAction>,
     pub input: Option<InputModal>,
     pub confirm: Option<ConfirmModal>,
+    pub properties: Option<PropertiesInfo>,
+    pub multi_selected: HashSet<PathBuf>,
+    pub tags: HashMap<PathBuf, u8>,
+    pub sys_icons: HashMap<String, Option<eframe::egui::TextureHandle>>,
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_focus: bool,
@@ -493,6 +519,10 @@ impl App {
             undo_stack: Vec::new(),
             input: None,
             confirm: None,
+            properties: None,
+            multi_selected: HashSet::new(),
+            tags: HashMap::new(),
+            sys_icons: HashMap::new(),
             palette_open: false,
             palette_query: String::new(),
             palette_focus: false,
@@ -681,7 +711,7 @@ impl App {
         self.preview.pdf_page = page_index;
         self.preview.pdf_loading = true;
         let generation = self.worker.request_pdf_page(path, page_index, 1024);
-        self.preview.last_gen = generation;
+        self.preview.pdf_last_gen = generation;
     }
 
     pub fn request_preview_if_enabled(&mut self) {
@@ -797,7 +827,7 @@ impl App {
                     thumb_h,
                     rgba,
                 } => {
-                    if self.preview.last_gen == generation {
+                    if self.preview.pdf_last_gen == generation {
                         self.preview.pdf_loading = false;
                         self.preview.pdf_page = page_index;
                         self.preview.pdf_total_pages = total_pages;
@@ -955,12 +985,64 @@ impl App {
         }
     }
 
+    pub fn open_properties_for(&mut self, entry: &DirEntryItem) {
+        let meta = fs::metadata(&entry.path).ok();
+        let created = meta.as_ref().and_then(|m| m.created().ok());
+        let accessed = meta.as_ref().and_then(|m| m.accessed().ok());
+        let readonly = meta
+            .as_ref()
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false);
+        self.properties = Some(PropertiesInfo {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+            type_label: file_type_label(entry),
+            size: entry.size,
+            created,
+            modified: entry.modified,
+            accessed,
+            readonly,
+            is_dir: entry.is_dir,
+            is_symlink: entry.is_symlink,
+            mode: entry.mode,
+        });
+    }
+
+    pub fn select_all(&mut self) {
+        let tab = self.active_tab();
+        let paths: Vec<PathBuf> = tab
+            .visible_indices
+            .iter()
+            .filter_map(|&i| tab.entries.get(i).map(|e| e.path.clone()))
+            .collect();
+        self.multi_selected = paths.into_iter().collect();
+        let n = self.multi_selected.len();
+        self.set_status(format!("Selected {n} items"), false);
+    }
+
     pub fn execute_command(&mut self, id: &str) {
         match id {
             "new_tab" => self.new_tab(),
             "close_tab" => self.close_active_tab(),
             "toggle_dual" => self.toggle_dual_pane(),
             "toggle_preview" => self.toggle_preview(),
+            "select_all" => self.select_all(),
+            "open_terminal" => {
+                let dir = self.active_tab().path.clone();
+                crate::win_shell::open_in_terminal(&dir);
+            }
+            "reveal_explorer" => {
+                if let Some(entry) = self.active_tab().selected_entry() {
+                    crate::win_shell::reveal_in_explorer(&entry.path);
+                } else {
+                    crate::win_shell::reveal_in_explorer(&self.active_tab().path);
+                }
+            }
+            "properties" => {
+                if let Some(entry) = self.active_tab().selected_entry().cloned() {
+                    self.open_properties_for(&entry);
+                }
+            }
             "toggle_view" => {
                 self.view_mode = match self.view_mode {
                     ViewMode::Details => ViewMode::Grid,
