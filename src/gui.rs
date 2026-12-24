@@ -1632,6 +1632,71 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
                 );
             });
         }
+        PreviewKind::Document { label, lines, thumb } => {
+            ui.label(RichText::new(label).size(11.5).strong().color(CODE_BLUE));
+            ui.add_space(4.0);
+            if let Some((tw, th, rgba)) = thumb {
+                draw_cached_preview_image(
+                    ui,
+                    &mut app.preview.texture,
+                    &data_path,
+                    *tw,
+                    *th,
+                    rgba,
+                    &mut app.quicklook_open,
+                );
+                ui.add_space(6.0);
+                ui.separator();
+            }
+            ScrollArea::vertical().id_salt("doc_preview_scroll").show(ui, |ui| {
+                for line in lines {
+                    let color = if line.starts_with("--- Slide ") {
+                        ACCENT
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    ui.label(RichText::new(line).size(12.0).color(color));
+                }
+            });
+        }
+        PreviewKind::Table { label, headers, rows, truncated, thumb } => {
+            ui.label(RichText::new(label).size(11.5).strong().color(DOC_GREEN));
+            ui.add_space(4.0);
+            if let Some((tw, th, rgba)) = thumb {
+                draw_cached_preview_image(
+                    ui,
+                    &mut app.preview.texture,
+                    &data_path,
+                    *tw,
+                    *th,
+                    rgba,
+                    &mut app.quicklook_open,
+                );
+                ui.add_space(6.0);
+                ui.separator();
+            }
+            ScrollArea::both().id_salt("table_preview_scroll").show(ui, |ui| {
+                egui::Grid::new("preview_table_grid")
+                    .striped(true)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in headers {
+                            ui.label(RichText::new(h).size(11.5).strong().color(ACCENT));
+                        }
+                        ui.end_row();
+                        for row in rows {
+                            for cell in row {
+                                ui.label(RichText::new(cell).size(11.0).color(TEXT_PRIMARY));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if *truncated {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Showing first rows… (Open in app for full sheet)").size(11.0).color(TEXT_MUTED));
+                }
+            });
+        }
         PreviewKind::Error(err) => {
             ui.colored_label(ERR_RED, err);
         }
@@ -2159,6 +2224,65 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                                     ui.label(RichText::new(format!("Folder — {total_count} items")).color(FOLDER_GOLD));
                                     for n in entries {
                                         ui.label(n);
+                                    }
+                                }
+                                PreviewKind::Document { label, lines, thumb } => {
+                                    ui.label(RichText::new(label).size(13.0).strong().color(CODE_BLUE));
+                                    ui.add_space(6.0);
+                                    if let Some((tw, th, rgba)) = thumb {
+                                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                                        if needs_upload {
+                                            let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
+                                            let tex = vp_ctx.load_texture("preview_img_vp", img, egui::TextureOptions::LINEAR);
+                                            app.preview.texture = Some((data_path.clone(), tex));
+                                        }
+                                        if let Some((_, tex)) = &app.preview.texture {
+                                            let scale = ((win_w - 40.0) / *tw as f32).min(240.0 / *th as f32).min(1.5).max(0.2);
+                                            ui.image((tex.id(), Vec2::new(*tw as f32 * scale, *th as f32 * scale)));
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                    }
+                                    for line in lines {
+                                        let color = if line.starts_with("--- Slide ") { ACCENT } else { TEXT_PRIMARY };
+                                        ui.label(RichText::new(line).size(13.0).color(color));
+                                    }
+                                }
+                                PreviewKind::Table { label, headers, rows, truncated, thumb } => {
+                                    ui.label(RichText::new(label).size(13.0).strong().color(DOC_GREEN));
+                                    ui.add_space(6.0);
+                                    if let Some((tw, th, rgba)) = thumb {
+                                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                                        if needs_upload {
+                                            let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
+                                            let tex = vp_ctx.load_texture("preview_img_vp", img, egui::TextureOptions::LINEAR);
+                                            app.preview.texture = Some((data_path.clone(), tex));
+                                        }
+                                        if let Some((_, tex)) = &app.preview.texture {
+                                            let scale = ((win_w - 40.0) / *tw as f32).min(180.0 / *th as f32).min(1.2).max(0.2);
+                                            ui.image((tex.id(), Vec2::new(*tw as f32 * scale, *th as f32 * scale)));
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                    }
+                                    egui::Grid::new("quicklook_table_grid")
+                                        .striped(true)
+                                        .spacing([14.0, 5.0])
+                                        .show(ui, |ui| {
+                                            for h in headers {
+                                                ui.label(RichText::new(h).size(12.5).strong().color(ACCENT));
+                                            }
+                                            ui.end_row();
+                                            for row in rows {
+                                                for cell in row {
+                                                    ui.label(RichText::new(cell).size(12.0).color(TEXT_PRIMARY));
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                    if *truncated {
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("Showing first rows… (Open in app for full sheet)").size(11.5).color(TEXT_MUTED));
                                     }
                                 }
                                 PreviewKind::Error(e) => {

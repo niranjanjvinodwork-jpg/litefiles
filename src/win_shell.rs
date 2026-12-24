@@ -627,13 +627,249 @@ try {
             .arg(format!("/select,{}", path.display()))
             .spawn();
     }
+
+    /// Extract readable text (Word/PowerPoint) or spreadsheet table rows (Excel)
+    /// from `.docx`, `.xlsx`, `.xlsm`, or `.pptx` using Windows' built-in .NET ZipFile.
+    pub fn extract_office_preview(path: &Path) -> Option<super::OfficeContent> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "docx" | "xlsx" | "xlsm" | "pptx") {
+            return None;
+        }
+
+        let cache_dir = std::env::temp_dir().join("litefiles_office_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let ps1_path = cache_dir.join("extract.ps1");
+
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $p = $env:LF_OFFICE_PATH
+    $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($p)
+    try {
+        function Read-EntryXml($name) {
+            $e = $zip.GetEntry($name)
+            if ($null -eq $e) { return $null }
+            $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
+            try { return [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+        }
+        if ($ext -eq '.docx') {
+            $xml = Read-EntryXml 'word/document.xml'
+            if ($null -eq $xml) { exit 0 }
+            $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
+            $paras = $xml.SelectNodes('//w:body/w:p', $ns)
+            $count = 0
+            Write-Output 'TYPE=WORD'
+            foreach ($para in $paras) {
+                $texts = $para.SelectNodes('.//w:t', $ns)
+                $line = ($texts | ForEach-Object { $_.'#text' }) -join ''
+                if ($line.Trim().Length -gt 0) {
+                    Write-Output $line
+                    $count++
+                    if ($count -ge 180) { break }
+                }
+            }
+        } elseif ($ext -eq '.xlsx' -or $ext -eq '.xlsm') {
+            $shared = @()
+            $ss = Read-EntryXml 'xl/sharedStrings.xml'
+            if ($null -ne $ss) {
+                $sns = New-Object System.Xml.XmlNamespaceManager($ss.NameTable)
+                $sns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+                foreach ($si in $ss.SelectNodes('//s:si', $sns)) {
+                    $ts = $si.SelectNodes('.//s:t', $sns)
+                    $shared += (($ts | ForEach-Object { $_.'#text' }) -join '')
+                }
+            }
+            $sheetName = 'Sheet1'
+            $wb = Read-EntryXml 'xl/workbook.xml'
+            if ($null -ne $wb) {
+                $wns = New-Object System.Xml.XmlNamespaceManager($wb.NameTable)
+                $wns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+                $first = $wb.SelectSingleNode('//s:sheets/s:sheet[1]', $wns)
+                if ($null -ne $first -and $first.name) { $sheetName = $first.name }
+            }
+            $sheetEntry = $zip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/sheet*.xml' } | Sort-Object FullName | Select-Object -First 1
+            if ($null -eq $sheetEntry) { exit 0 }
+            $sr = New-Object System.IO.StreamReader($sheetEntry.Open(), [System.Text.Encoding]::UTF8)
+            try { $sxml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+            $ns = New-Object System.Xml.XmlNamespaceManager($sxml.NameTable)
+            $ns.AddNamespace('s', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+            Write-Output "TYPE=EXCEL"
+            Write-Output "SHEET=$sheetName"
+            $rowCount = 0
+            foreach ($row in $sxml.SelectNodes('//s:sheetData/s:row', $ns)) {
+                $cells = @()
+                foreach ($c in $row.SelectNodes('s:c', $ns)) {
+                    if ($cells.Count -ge 14) { break }
+                    $t = $c.GetAttribute('t')
+                    $val = ''
+                    if ($t -eq 's') {
+                        $v = $c.SelectSingleNode('s:v', $ns)
+                        if ($null -ne $v) {
+                            $idx = 0
+                            if ([int]::TryParse($v.InnerText, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
+                                $val = $shared[$idx]
+                            }
+                        }
+                    } elseif ($t -eq 'inlineStr') {
+                        $is = $c.SelectNodes('.//s:t', $ns)
+                        $val = ($is | ForEach-Object { $_.'#text' }) -join ''
+                    } else {
+                        $v = $c.SelectSingleNode('s:v', $ns)
+                        if ($null -ne $v) { $val = $v.InnerText }
+                    }
+                    $val = $val -replace "[\r\n\t]+", ' '
+                    $cells += $val
+                }
+                if ($cells.Count -gt 0) {
+                    Write-Output ($cells -join "`t")
+                    $rowCount++
+                    if ($rowCount -ge 45) { break }
+                }
+            }
+        } elseif ($ext -eq '.pptx') {
+            $slides = $zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object {
+                [int]($_.Name -replace '\D', '')
+            }
+            Write-Output "TYPE=PPT"
+            Write-Output "SLIDES=$($slides.Count)"
+            $shown = 0
+            foreach ($sl in $slides) {
+                $shown++
+                if ($shown -gt 10) { break }
+                $sr = New-Object System.IO.StreamReader($sl.Open(), [System.Text.Encoding]::UTF8)
+                try { $xml = [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+                $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+                $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+                Write-Output "--- Slide $shown ---"
+                foreach ($p in $xml.SelectNodes('//a:p', $ns)) {
+                    $ts = $p.SelectNodes('.//a:t', $ns)
+                    $line = ($ts | ForEach-Object { $_.'#text' }) -join ''
+                    if ($line.Trim().Length -gt 0) {
+                        Write-Output $line
+                    }
+                }
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+} catch {
+    exit 1
+}
+"#;
+        let _ = std::fs::write(&ps1_path, script);
+
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1_path)
+            .env("LF_OFFICE_PATH", path)
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            .output()
+            .ok()?;
+
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut lines = stdout.lines();
+        let kind = lines.next()?.trim();
+        match kind {
+            "TYPE=WORD" => {
+                let text_lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+                if text_lines.is_empty() {
+                    None
+                } else {
+                    Some(super::OfficeContent::Document {
+                        label: "Word Document (.docx)".to_string(),
+                        lines: text_lines,
+                    })
+                }
+            }
+            "TYPE=EXCEL" => {
+                let sheet = lines
+                    .next()
+                    .and_then(|l| l.strip_prefix("SHEET="))
+                    .unwrap_or("Sheet1")
+                    .to_string();
+                let mut rows: Vec<Vec<String>> = lines
+                    .map(|l| l.split('\t').map(|c| c.to_string()).collect())
+                    .collect();
+                if rows.is_empty() {
+                    return None;
+                }
+                let headers = rows.remove(0);
+                Some(super::OfficeContent::Table {
+                    label: format!("Excel Spreadsheet • {sheet}"),
+                    headers,
+                    rows,
+                })
+            }
+            "TYPE=PPT" => {
+                let slide_count = lines
+                    .next()
+                    .and_then(|l| l.strip_prefix("SLIDES="))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let text_lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+                if text_lines.is_empty() {
+                    None
+                } else {
+                    Some(super::OfficeContent::Document {
+                        label: format!("PowerPoint Presentation ({slide_count} slides)"),
+                        lines: text_lines,
+                    })
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub enum OfficeContent {
+    Document {
+        label: String,
+        lines: Vec<String>,
+    },
+    Table {
+        label: String,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
 }
 
 #[cfg(windows)]
 pub use imp::{
-    get_cached_pdf_page0, get_drive_label, get_shell_thumbnail, get_system_icon, open_in_terminal,
-    read_explorer_quick_access, render_pdf_page, reveal_in_explorer,
+    extract_office_preview, get_cached_pdf_page0, get_drive_label, get_shell_thumbnail,
+    get_system_icon, open_in_terminal, read_explorer_quick_access, render_pdf_page,
+    reveal_in_explorer,
 };
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn extract_office_preview(_path: &std::path::Path) -> Option<OfficeContent> {
+    None
+}
 
 #[cfg(not(windows))]
 #[allow(dead_code)]

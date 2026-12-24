@@ -92,6 +92,18 @@ pub enum PreviewKind {
         magic_desc: String,
         hex_lines: Vec<String>,
     },
+    Document {
+        label: String,
+        lines: Vec<String>,
+        thumb: Option<(usize, usize, Vec<u8>)>,
+    },
+    Table {
+        label: String,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        truncated: bool,
+        thumb: Option<(usize, usize, Vec<u8>)>,
+    },
     Error(String),
 }
 
@@ -620,9 +632,32 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP)
+    // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, AVIF, HEIC, SVG, PSD, RAW...)
     // Prefer Windows Explorer's pre-cached thumbnail (1-5 ms) over full-res decode (250-600 ms).
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+    if matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "svg"
+            | "psd"
+            | "tga"
+            | "raw"
+            | "cr2"
+            | "nef"
+            | "arw"
+            | "dng"
+    ) {
         let dims = image::image_dimensions(path).ok();
         if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 420) {
             let (orig_w, orig_h) = dims.unwrap_or((thumb_w as u32, thumb_h as u32));
@@ -642,7 +677,9 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                 mode,
             };
         }
-        if size <= 16 * 1024 * 1024 {
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+            && size <= 16 * 1024 * 1024
+        {
             if let Ok(img) = image::open(path) {
                 let orig_w = img.width();
                 let orig_h = img.height();
@@ -670,12 +707,91 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 2. ZIP-based archives & Office docs (zip, docx, xlsx, pptx, jar, apk, epub, cbz)
+    // 2. CSV / TSV Spreadsheets (instant pure-Rust table preview)
+    if matches!(ext.as_str(), "csv" | "tsv") {
+        if let Some((headers, rows, truncated)) = parse_delimited_table(path, if ext == "tsv" { '\t' } else { ',' }, 60, 16) {
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::Table {
+                    label: if ext == "tsv" {
+                        "TSV Spreadsheet".to_string()
+                    } else {
+                        "CSV Spreadsheet".to_string()
+                    },
+                    headers,
+                    rows,
+                    truncated,
+                    thumb: None,
+                },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+    }
+
+    // 3. Microsoft Office & OpenDocument (Word, Excel, PowerPoint, ODT, ODS, ODP)
     if matches!(
         ext.as_str(),
-        "zip" | "docx" | "xlsx" | "pptx" | "jar" | "apk" | "epub" | "cbz"
+        "docx" | "doc" | "xlsx" | "xls" | "xlsm" | "pptx" | "ppt" | "odt" | "ods" | "odp"
     ) {
-        let thumb = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "epub" | "cbz") {
+        let thumb = crate::win_shell::get_shell_thumbnail(path, 384);
+        if let Some(office) = crate::win_shell::extract_office_preview(path) {
+            let kind = match office {
+                crate::win_shell::OfficeContent::Document { label, lines } => {
+                    PreviewKind::Document { label, lines, thumb }
+                }
+                crate::win_shell::OfficeContent::Table { label, headers, rows } => {
+                    let truncated = rows.len() >= 44;
+                    PreviewKind::Table {
+                        label,
+                        headers,
+                        rows,
+                        truncated,
+                        thumb,
+                    }
+                }
+            };
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind,
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+        if let Some((thumb_w, thumb_h, rgba)) = thumb {
+            let label = match ext.as_str() {
+                "docx" | "doc" | "odt" => "Word Document",
+                "xlsx" | "xls" | "xlsm" | "ods" => "Excel Spreadsheet",
+                "pptx" | "ppt" | "odp" => "PowerPoint Presentation",
+                _ => "Office Document",
+            };
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::ShellPreview {
+                    thumb_w,
+                    thumb_h,
+                    rgba,
+                    label: label.to_string(),
+                    details: vec![format!("Extension: .{ext}")],
+                },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+    }
+
+    // 4. ZIP-based archives (zip, jar, apk, epub, cbz)
+    if matches!(ext.as_str(), "zip" | "jar" | "apk" | "epub" | "cbz") {
+        let thumb = if matches!(ext.as_str(), "epub" | "cbz") {
             crate::win_shell::get_shell_thumbnail(path, 384)
         } else {
             None
@@ -693,7 +809,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 3. PDF header (instant cached page 1 if previously rendered; live pages load on litefiles-pdf)
+    // 5. PDF header (instant cached page 1 if previously rendered; live pages load on litefiles-pdf)
     if ext == "pdf" {
         if let Some((version, approx_pages)) = inspect_pdf(path) {
             let thumb = crate::win_shell::get_cached_pdf_page0(path);
@@ -825,6 +941,65 @@ fn format_hex_dump(bytes: &[u8]) -> Vec<String> {
         lines.push(format!("{:04x}: {:<49} |{}|", i * 16, hex, ascii));
     }
     lines
+}
+
+fn parse_delimited_table(
+    path: &Path,
+    delim: char,
+    max_rows: usize,
+    max_cols: usize,
+) -> Option<(Vec<String>, Vec<Vec<String>>, bool)> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut truncated = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if rows.len() >= max_rows + 1 {
+            truncated = true;
+            break;
+        }
+        let mut cells = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else if c == delim && !in_quotes {
+                if cells.len() < max_cols {
+                    cells.push(cur.trim().to_string());
+                }
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+        }
+        if cells.len() < max_cols {
+            cells.push(cur.trim().to_string());
+        }
+        rows.push(cells);
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    let headers = rows.remove(0);
+    Some((headers, rows, truncated))
 }
 
 fn inspect_pdf(path: &Path) -> Option<(String, usize)> {
