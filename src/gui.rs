@@ -63,6 +63,7 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.worker.set_wake_ctx(ctx);
         let dirty = self.poll_worker();
         handle_shortcuts(self, ctx);
 
@@ -192,16 +193,12 @@ impl eframe::App for App {
             self.dragging = None;
         }
 
-        // Adaptive repaint: 16ms while preview/PDF loads for instant Quick Look,
-        // 100ms for background dir/search scans, 0% CPU when idle.
-        if self.preview.loading || self.preview.pdf_loading {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.is_busy() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else if dirty || self.dragging.is_some() {
+        // Pure event-driven repaint: workers wake the UI directly on completion,
+        // keeping CPU at ~0% both when idle and while waiting on PDF/preview renders.
+        if dirty || self.dragging.is_some() {
             ctx.request_repaint();
         } else if self.status.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(300));
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }
@@ -1903,7 +1900,6 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
     let pdf_page = app.preview.pdf_page;
     let pdf_total = app.preview.pdf_total_pages;
     let pdf_loading = app.preview.pdf_loading;
-    let preview_loading = app.preview.loading;
 
     let pdf_error = app.preview.pdf_error.clone();
     let title = if matches!(&data.kind, PreviewKind::Pdf { .. }) && pdf_total > 0 {
@@ -1935,9 +1931,6 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
             if vp_ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && pdf_page > 0 {
                 req_pdf_page = Some(pdf_page - 1);
             }
-        }
-        if preview_loading || pdf_loading {
-            vp_ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         egui::CentralPanel::default()

@@ -152,19 +152,37 @@ pub struct FsWorker {
     tx_preview: Sender<WorkerRequest>,
     tx_pdf: Sender<WorkerRequest>,
     rx: Receiver<WorkerResponse>,
+    wake_ctx: Arc<std::sync::Mutex<Option<eframe::egui::Context>>>,
     pub dir_gen: [Arc<AtomicU64>; 2],
     pub preview_gen: Arc<AtomicU64>,
     pub pdf_gen: Arc<AtomicU64>,
     pub search_gen: Arc<AtomicU64>,
 }
 
+fn wake_ui(slot: &Arc<std::sync::Mutex<Option<eframe::egui::Context>>>) {
+    if let Ok(guard) = slot.lock() {
+        if let Some(ref ctx) = *guard {
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl FsWorker {
+    pub fn set_wake_ctx(&self, ctx: &eframe::egui::Context) {
+        if let Ok(mut guard) = self.wake_ctx.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+    }
+
     pub fn spawn() -> Self {
         let (io_tx, io_rx) = mpsc::channel::<WorkerRequest>();
         let (prev_tx, prev_rx) = mpsc::channel::<WorkerRequest>();
         let (pdf_tx, pdf_rx) = mpsc::channel::<WorkerRequest>();
         let (res_tx, res_rx) = mpsc::channel::<WorkerResponse>();
 
+        let wake_ctx = Arc::new(std::sync::Mutex::new(None));
         let dir_gen = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
         let preview_gen = Arc::new(AtomicU64::new(0));
         let pdf_gen = Arc::new(AtomicU64::new(0));
@@ -175,6 +193,7 @@ impl FsWorker {
         let dg1 = Arc::clone(&dir_gen[1]);
         let sg = Arc::clone(&search_gen);
         let io_res_tx = res_tx.clone();
+        let io_wake = Arc::clone(&wake_ctx);
         thread::Builder::new()
             .name("litefiles-io".to_string())
             .spawn(move || {
@@ -213,6 +232,7 @@ impl FsWorker {
                                 entries,
                                 elapsed_ms,
                             });
+                            wake_ui(&io_wake);
                         }
                         WorkerRequest::SearchRecursive {
                             generation,
@@ -245,10 +265,12 @@ impl FsWorker {
                                 elapsed_ms,
                                 capped,
                             });
+                            wake_ui(&io_wake);
                         }
                         WorkerRequest::LoadExplorerQuickAccess => {
                             let items = crate::win_shell::read_explorer_quick_access();
                             let _ = io_res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
+                            wake_ui(&io_wake);
                         }
                         _ => {}
                     }
@@ -259,6 +281,7 @@ impl FsWorker {
         // Thread 2: Instant preview thread (Shell thumbnail / image / text / ZIP / hex)
         let pg = Arc::clone(&preview_gen);
         let prev_res_tx = res_tx.clone();
+        let prev_wake = Arc::clone(&wake_ctx);
         thread::Builder::new()
             .name("litefiles-preview".to_string())
             .spawn(move || {
@@ -281,6 +304,7 @@ impl FsWorker {
                             continue;
                         }
                         let _ = prev_res_tx.send(WorkerResponse::PreviewLoaded { generation, data });
+                        wake_ui(&prev_wake);
                     }
                 }
             })
@@ -288,10 +312,15 @@ impl FsWorker {
 
         // Thread 3: Dedicated PDF multi-page renderer (never stalls folder/file previews)
         let pdf_g = Arc::clone(&pdf_gen);
+        let pdf_wake = Arc::clone(&wake_ctx);
         thread::Builder::new()
             .name("litefiles-pdf".to_string())
             .spawn(move || {
-                while let Ok(req) = pdf_rx.recv() {
+                while let Ok(mut req) = pdf_rx.recv() {
+                    // Drain stale queued PDF requests so we never spawn wasted PowerShell processes.
+                    while let Ok(newer) = pdf_rx.try_recv() {
+                        req = newer;
+                    }
                     if let WorkerRequest::LoadPdfPage {
                         generation,
                         path,
@@ -314,6 +343,7 @@ impl FsWorker {
                                         thumb_h,
                                         rgba,
                                     });
+                                    wake_ui(&pdf_wake);
                                 }
                             }
                             Err(reason) => {
@@ -323,6 +353,7 @@ impl FsWorker {
                                         path,
                                         reason,
                                     });
+                                    wake_ui(&pdf_wake);
                                 }
                             }
                         }
@@ -336,6 +367,7 @@ impl FsWorker {
             tx_preview: prev_tx,
             tx_pdf: pdf_tx,
             rx: res_rx,
+            wake_ctx,
             dir_gen,
             preview_gen,
             pdf_gen,

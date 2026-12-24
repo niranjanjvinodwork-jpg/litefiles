@@ -543,6 +543,7 @@ impl App {
         app
     }
 
+    #[allow(dead_code)]
     pub fn is_busy(&self) -> bool {
         self.active_tab().loading
             || (self.dual_pane && self.panes[1].tab().loading)
@@ -707,7 +708,7 @@ impl App {
         self.preview.pdf_loading = true;
         self.preview.pdf_error = None;
         self.preview.pdf_last_path = Some(path.clone());
-        let generation = self.worker.request_pdf_page(path, page_index, 840);
+        let generation = self.worker.request_pdf_page(path, page_index, 640);
         self.preview.pdf_last_gen = generation;
     }
 
@@ -814,7 +815,7 @@ impl App {
                                 self.preview.cache.remove(pos);
                             }
                             self.preview.cache.push_front(data.clone());
-                            while self.preview.cache.len() > 12 {
+                            while self.preview.cache.len() > 6 {
                                 self.preview.cache.pop_back();
                             }
                         }

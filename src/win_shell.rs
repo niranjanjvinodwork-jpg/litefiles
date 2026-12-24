@@ -367,6 +367,7 @@ mod imp {
     ) -> Result<(usize, usize, usize, Vec<u8>), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
         let cache_dir = std::env::temp_dir().join("litefiles_pdf_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -401,7 +402,7 @@ try {
     Function Await($WinRtTask, $ResultType) {
         $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
         $netTask = $asTask.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(15000)) { throw 'PDF operation timed out (15s)' }
+        if (-not $netTask.Wait(12000)) { throw 'PDF operation timed out (12s)' }
         $netTask.Result
     }
     $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -409,7 +410,7 @@ try {
     })[0]
     Function AwaitAction($WinRtTask) {
         $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-        if (-not $netTask.Wait(15000)) { throw 'PDF render timed out (15s)' }
+        if (-not $netTask.Wait(12000)) { throw 'PDF render timed out (12s)' }
     }
 
     $pdfPath = $env:LF_PDF_PATH
@@ -424,12 +425,9 @@ try {
     if ($count -le 0) { throw 'PDF has no pages' }
     if ($startIdx -ge $count) { $startIdx = $count - 1 }
 
-    $endIdx = [Math]::Min($count - 1, $startIdx + 1)
-
-    for ($i = $startIdx; $i -le $endIdx; $i++) {
-        $full = [System.IO.Path]::Combine($cacheDir, "${key}_p${i}.png")
-        if (Test-Path -LiteralPath $full) { continue }
-        $page = $doc.GetPage([uint32]$i)
+    $full = [System.IO.Path]::Combine($cacheDir, "${key}_p${startIdx}.png")
+    if (-not (Test-Path -LiteralPath $full)) {
+        $page = $doc.GetPage([uint32]$startIdx)
         $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
         if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
         $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
@@ -480,7 +478,7 @@ try {
             .env("LF_PDF_KEY", key.to_string())
             .env("LF_PDF_PAGE", page_index.to_string())
             .env("LF_PDF_WIDTH", max_width.to_string())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
             .output()
             .map_err(|e| format!("Failed to start PDF renderer: {e}"))?;
 
