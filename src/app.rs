@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::fs_worker::{
@@ -8,12 +9,19 @@ use crate::fs_worker::{
 };
 use crate::sort::SortKey;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Details,
+    Grid,
+}
+
 pub struct TabState {
     pub path: PathBuf,
+    pub history_back: Vec<PathBuf>,
+    pub history_forward: Vec<PathBuf>,
     pub entries: Vec<DirEntryItem>,
     pub visible_indices: Vec<usize>,
     pub selected: usize,
-    pub scroll: usize,
     pub sort_key: SortKey,
     pub sort_desc: bool,
     pub show_hidden: bool,
@@ -22,16 +30,20 @@ pub struct TabState {
     pub last_gen: u64,
     pub last_load_ms: Option<u64>,
     pub error: Option<String>,
+    pub editing_path: bool,
+    pub path_input: String,
 }
 
 impl TabState {
     pub fn new(path: PathBuf) -> Self {
+        let path_input = path.to_string_lossy().into_owned();
         Self {
             path,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
             entries: Vec::new(),
             visible_indices: Vec::new(),
             selected: 0,
-            scroll: 0,
             sort_key: SortKey::Name,
             sort_desc: false,
             show_hidden: false,
@@ -40,6 +52,8 @@ impl TabState {
             last_gen: 0,
             last_load_ms: None,
             error: None,
+            editing_path: false,
+            path_input,
         }
     }
 
@@ -66,7 +80,6 @@ impl TabState {
         }
         if self.visible_indices.is_empty() {
             self.selected = 0;
-            self.scroll = 0;
         } else if self.selected >= self.visible_indices.len() {
             self.selected = self.visible_indices.len() - 1;
         }
@@ -75,17 +88,6 @@ impl TabState {
     pub fn selected_entry(&self) -> Option<&DirEntryItem> {
         let idx = *self.visible_indices.get(self.selected)?;
         self.entries.get(idx)
-    }
-
-    pub fn ensure_scroll(&mut self, viewport_rows: usize) {
-        if viewport_rows == 0 {
-            return;
-        }
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + viewport_rows {
-            self.scroll = self.selected + 1 - viewport_rows;
-        }
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -148,21 +150,19 @@ pub enum UndoAction {
 
 #[derive(Debug, Clone)]
 pub enum InputKind {
-    Filter,
     NewFile,
     NewDir,
     Rename { target: PathBuf },
-    GoToPath,
     SearchQuery,
-    CommandPalette,
 }
 
 #[derive(Debug, Clone)]
 pub struct InputModal {
     pub kind: InputKind,
+    pub title: String,
     pub prompt: String,
     pub value: String,
-    pub cursor_selected: usize,
+    pub focus_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -172,53 +172,24 @@ pub struct ConfirmModal {
     pub delete_target: PathBuf,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SearchState {
     pub active: bool,
     pub root: PathBuf,
     pub query: String,
     pub results: Vec<PathBuf>,
-    pub selected: usize,
-    pub scroll: usize,
     pub loading: bool,
     pub last_gen: u64,
     pub elapsed_ms: Option<u64>,
     pub capped: bool,
 }
 
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            root: PathBuf::new(),
-            query: String::new(),
-            results: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            loading: false,
-            last_gen: 0,
-            elapsed_ms: None,
-            capped: false,
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct PreviewState {
     pub enabled: bool,
     pub loading: bool,
     pub last_gen: u64,
     pub data: Option<PreviewData>,
-}
-
-impl Default for PreviewState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            loading: false,
-            last_gen: 0,
-            data: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,46 +203,46 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "new_tab", label: "New tab", shortcut: "Ctrl+T" },
     PaletteCommand { id: "close_tab", label: "Close tab", shortcut: "Ctrl+W" },
     PaletteCommand { id: "toggle_dual", label: "Toggle dual pane", shortcut: "F2 / Ctrl+\\" },
-    PaletteCommand { id: "toggle_preview", label: "Toggle preview (DirectLook)", shortcut: "Space" },
+    PaletteCommand { id: "toggle_preview", label: "Toggle DirectLook preview", shortcut: "Space" },
+    PaletteCommand { id: "toggle_view", label: "Toggle Details / Grid view", shortcut: "Ctrl+Shift+V" },
     PaletteCommand { id: "toggle_hidden", label: "Toggle hidden files", shortcut: "." },
-    PaletteCommand { id: "sort_cycle", label: "Cycle sort key (Name/Size/Modified)", shortcut: "s" },
-    PaletteCommand { id: "sort_reverse", label: "Reverse sort direction", shortcut: "S" },
-    PaletteCommand { id: "filter", label: "Filter current folder", shortcut: "/" },
-    PaletteCommand { id: "search", label: "Recursive search", shortcut: "Ctrl+F" },
-    PaletteCommand { id: "new_file", label: "Create new file", shortcut: "n" },
-    PaletteCommand { id: "new_dir", label: "Create new folder", shortcut: "N" },
-    PaletteCommand { id: "rename", label: "Rename selected item", shortcut: "r" },
+    PaletteCommand { id: "sort_name", label: "Sort by Name", shortcut: "" },
+    PaletteCommand { id: "sort_size", label: "Sort by Size", shortcut: "" },
+    PaletteCommand { id: "sort_modified", label: "Sort by Date Modified", shortcut: "" },
+    PaletteCommand { id: "sort_reverse", label: "Reverse sort order", shortcut: "" },
+    PaletteCommand { id: "search", label: "Search subfolders recursively", shortcut: "Ctrl+F" },
+    PaletteCommand { id: "new_file", label: "New file", shortcut: "Ctrl+N" },
+    PaletteCommand { id: "new_dir", label: "New folder", shortcut: "Ctrl+Shift+N" },
+    PaletteCommand { id: "rename", label: "Rename selected item", shortcut: "F2 / R" },
     PaletteCommand { id: "copy_other", label: "Copy to other pane", shortcut: "F5" },
     PaletteCommand { id: "move_other", label: "Move to other pane", shortcut: "F6" },
-    PaletteCommand { id: "yank", label: "Copy to clipboard", shortcut: "y" },
-    PaletteCommand { id: "cut", label: "Cut to clipboard", shortcut: "x" },
-    PaletteCommand { id: "paste", label: "Paste clipboard", shortcut: "p" },
     PaletteCommand { id: "undo", label: "Undo last action", shortcut: "Ctrl+Z" },
-    PaletteCommand { id: "delete", label: "Delete selected item", shortcut: "d / Del" },
-    PaletteCommand { id: "goto", label: "Go to path", shortcut: "g" },
+    PaletteCommand { id: "delete", label: "Delete selected item", shortcut: "Delete" },
     PaletteCommand { id: "refresh", label: "Refresh current folder", shortcut: "Ctrl+R" },
-    PaletteCommand { id: "help", label: "Show help", shortcut: "?" },
-    PaletteCommand { id: "quit", label: "Quit litefiles", shortcut: "q" },
 ];
 
 pub struct App {
     pub panes: [PaneState; 2],
     pub active_pane: usize,
     pub dual_pane: bool,
+    pub view_mode: ViewMode,
+    pub show_sidebar: bool,
     pub preview: PreviewState,
     pub search: SearchState,
     pub clipboard: Option<Clipboard>,
     pub undo_stack: Vec<UndoAction>,
     pub input: Option<InputModal>,
     pub confirm: Option<ConfirmModal>,
-    pub show_help: bool,
-    pub status: Option<(String, Instant, bool)>, // (msg, expires_at, is_error)
-    pub should_quit: bool,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_focus: bool,
+    pub quick_access: Vec<(String, PathBuf)>,
+    pub drives: Vec<(String, PathBuf)>,
+    pub status: Option<(String, Instant, bool)>,
     pub worker: FsWorker,
-    pub viewport_rows: usize,
 }
 
-fn clean_canonical(path: &Path) -> PathBuf {
+pub fn clean_canonical(path: &Path) -> PathBuf {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
@@ -284,6 +255,85 @@ fn clean_canonical(path: &Path) -> PathBuf {
     canon
 }
 
+pub fn file_type_label(entry: &DirEntryItem) -> String {
+    if entry.is_dir {
+        return "Folder".to_string();
+    }
+    if entry.is_symlink {
+        return "Shortcut".to_string();
+    }
+    match entry.path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{} file", ext.to_ascii_uppercase()),
+        _ => "File".to_string(),
+    }
+}
+
+pub fn quick_access_dirs() -> Vec<(String, PathBuf)> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let mut items = vec![("Home".to_string(), home.clone())];
+    for label in ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"] {
+        let p = home.join(label);
+        if p.is_dir() {
+            items.push((label.to_string(), p));
+        }
+    }
+    items
+}
+
+pub fn available_drives() -> Vec<(String, PathBuf)> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            let p = PathBuf::from(&root);
+            if p.exists() {
+                out.push((format!("Local Disk ({}:)", letter as char), p));
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        vec![("Root (/)".to_string(), PathBuf::from("/"))]
+    }
+}
+
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open: {e}"))?;
+        Ok(())
+    }
+}
+
 impl App {
     pub fn new(start_path: PathBuf) -> Self {
         let abs = clean_canonical(&start_path);
@@ -292,21 +342,32 @@ impl App {
             panes: [PaneState::new(abs.clone()), PaneState::new(abs)],
             active_pane: 0,
             dual_pane: false,
+            view_mode: ViewMode::Details,
+            show_sidebar: true,
             preview: PreviewState::default(),
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
             input: None,
             confirm: None,
-            show_help: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_focus: false,
+            quick_access: quick_access_dirs(),
+            drives: available_drives(),
             status: None,
-            should_quit: false,
             worker,
-            viewport_rows: 20,
         };
         app.reload_pane(0);
         app.reload_pane(1);
         app
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active_tab().loading
+            || (self.dual_pane && self.panes[1].tab().loading)
+            || self.preview.loading
+            || self.search.loading
     }
 
     pub fn active_tab(&self) -> &TabState {
@@ -342,43 +403,67 @@ impl App {
         self.reload_pane(self.active_pane);
     }
 
-    pub fn navigate_active(&mut self, path: PathBuf) {
+    pub fn navigate_pane(&mut self, pane: usize, path: PathBuf, push_history: bool) {
+        self.active_pane = pane;
         let target = if path.is_absolute() {
             path
         } else {
-            self.active_tab().path.join(path)
+            self.panes[pane].tab().path.join(path)
         };
         if !target.is_dir() {
             self.set_status(format!("Not a directory: {}", target.display()), true);
             return;
         }
         let canon = clean_canonical(&target);
-        let tab = self.active_tab_mut();
-        tab.path = canon;
+        let tab = self.panes[pane].tab_mut();
+        if push_history && tab.path != canon {
+            let old = tab.path.clone();
+            tab.history_back.push(old);
+            tab.history_forward.clear();
+        }
+        tab.path = canon.clone();
+        tab.path_input = canon.to_string_lossy().into_owned();
+        tab.editing_path = false;
         tab.selected = 0;
-        tab.scroll = 0;
         tab.filter.clear();
-        self.reload_active();
+        self.reload_pane(pane);
         self.request_preview_if_enabled();
     }
 
-    pub fn enter_selected(&mut self) {
-        let Some(entry) = self.active_tab().selected_entry().cloned() else {
+    pub fn navigate_active(&mut self, path: PathBuf) {
+        self.navigate_pane(self.active_pane, path, true);
+    }
+
+    pub fn go_back(&mut self) {
+        let Some(prev) = self.active_tab_mut().history_back.pop() else {
             return;
         };
-        if entry.is_dir {
-            self.navigate_active(entry.path);
-        } else {
-            self.preview.enabled = true;
-            self.request_preview_if_enabled();
-        }
+        let curr = self.active_tab().path.clone();
+        self.active_tab_mut().history_forward.push(curr);
+        self.navigate_pane(self.active_pane, prev, false);
+    }
+
+    pub fn go_forward(&mut self) {
+        let Some(next) = self.active_tab_mut().history_forward.pop() else {
+            return;
+        };
+        let curr = self.active_tab().path.clone();
+        self.active_tab_mut().history_back.push(curr);
+        self.navigate_pane(self.active_pane, next, false);
     }
 
     pub fn go_parent(&mut self) {
         let current = self.active_tab().path.clone();
         if let Some(parent) = current.parent() {
-            let parent_buf = parent.to_path_buf();
-            self.navigate_active(parent_buf);
+            self.navigate_active(parent.to_path_buf());
+        }
+    }
+
+    pub fn open_entry(&mut self, entry: &DirEntryItem) {
+        if entry.is_dir {
+            self.navigate_active(entry.path.clone());
+        } else if let Err(e) = open_with_system(&entry.path) {
+            self.set_status(e, true);
         }
     }
 
@@ -390,32 +475,23 @@ impl App {
         pane.tabs.push(tab);
         pane.active_tab = pane.tabs.len() - 1;
         self.reload_active();
-        self.set_status("Opened new tab", false);
     }
 
-    pub fn close_tab(&mut self) {
-        let pane = &mut self.panes[self.active_pane];
+    pub fn close_tab_at(&mut self, pane_idx: usize, tab_idx: usize) {
+        let pane = &mut self.panes[pane_idx];
         if pane.tabs.len() <= 1 {
-            self.set_status("Cannot close the last tab", false);
             return;
         }
-        pane.tabs.remove(pane.active_tab);
+        pane.tabs.remove(tab_idx);
         if pane.active_tab >= pane.tabs.len() {
             pane.active_tab = pane.tabs.len() - 1;
         }
         self.request_preview_if_enabled();
-        self.set_status("Closed tab", false);
     }
 
-    pub fn switch_tab(&mut self, delta: isize) {
-        let pane = &mut self.panes[self.active_pane];
-        let len = pane.tabs.len();
-        if len <= 1 {
-            return;
-        }
-        let next = (pane.active_tab as isize + delta).rem_euclid(len as isize) as usize;
-        pane.active_tab = next;
-        self.request_preview_if_enabled();
+    pub fn close_active_tab(&mut self) {
+        let idx = self.panes[self.active_pane].active_tab;
+        self.close_tab_at(self.active_pane, idx);
     }
 
     pub fn toggle_dual_pane(&mut self) {
@@ -425,14 +501,6 @@ impl App {
         } else {
             self.reload_pane(1);
         }
-        self.set_status(
-            if self.dual_pane {
-                "Dual pane enabled"
-            } else {
-                "Single pane mode"
-            },
-            false,
-        );
     }
 
     pub fn toggle_preview(&mut self) {
@@ -512,8 +580,6 @@ impl App {
                         self.search.root = root;
                         self.search.query = query;
                         self.search.results = results;
-                        self.search.selected = 0;
-                        self.search.scroll = 0;
                         self.search.elapsed_ms = Some(elapsed_ms);
                         self.search.capped = capped;
                     }
@@ -529,19 +595,16 @@ impl App {
         dirty
     }
 
-    pub fn yank_selected(&mut self, mode: ClipboardMode) {
-        let Some(entry) = self.active_tab().selected_entry() else {
-            return;
-        };
+    pub fn yank_path(&mut self, path: PathBuf, mode: ClipboardMode) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let label = match mode {
             ClipboardMode::Copy => "Copied",
             ClipboardMode::Cut => "Cut",
         };
-        let name = entry.name.clone();
-        self.clipboard = Some(Clipboard {
-            path: entry.path.clone(),
-            mode,
-        });
+        self.clipboard = Some(Clipboard { path, mode });
         self.set_status(format!("{label}: {name}"), false);
     }
 
@@ -582,15 +645,14 @@ impl App {
 
     pub fn transfer_to_other_pane(&mut self, is_move: bool) {
         if !self.dual_pane {
-            self.set_status("Enable dual pane first (F2 / Ctrl+\\)", false);
+            self.set_status("Enable dual pane first (F2)", false);
             return;
         }
         let Some(entry) = self.active_tab().selected_entry().cloned() else {
             return;
         };
         let other = 1 - self.active_pane;
-        let dst_dir = self.panes[other].tab().path.clone();
-        let dst = dst_dir.join(&entry.name);
+        let dst = self.panes[other].tab().path.join(&entry.name);
         if is_move {
             match move_path(&entry.path, &dst) {
                 Ok(()) => {
@@ -660,99 +722,79 @@ impl App {
         }
     }
 
-    pub fn filtered_palette_commands(query: &str) -> Vec<&'static PaletteCommand> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return PALETTE_COMMANDS.iter().collect();
-        }
-        PALETTE_COMMANDS
-            .iter()
-            .filter(|c| {
-                c.label.to_ascii_lowercase().contains(&q)
-                    || c.id.to_ascii_lowercase().contains(&q)
-                    || c.shortcut.to_ascii_lowercase().contains(&q)
-            })
-            .collect()
-    }
-
     pub fn execute_command(&mut self, id: &str) {
         match id {
             "new_tab" => self.new_tab(),
-            "close_tab" => self.close_tab(),
+            "close_tab" => self.close_active_tab(),
             "toggle_dual" => self.toggle_dual_pane(),
             "toggle_preview" => self.toggle_preview(),
+            "toggle_view" => {
+                self.view_mode = match self.view_mode {
+                    ViewMode::Details => ViewMode::Grid,
+                    ViewMode::Grid => ViewMode::Details,
+                };
+            }
             "toggle_hidden" => {
                 let tab = self.active_tab_mut();
                 tab.show_hidden = !tab.show_hidden;
-                let shown = tab.show_hidden;
                 self.reload_active();
-                self.set_status(
-                    if shown { "Showing hidden files" } else { "Hiding hidden files" },
-                    false,
-                );
             }
-            "sort_cycle" => {
-                let tab = self.active_tab_mut();
-                tab.sort_key = tab.sort_key.next();
-                let label = tab.sort_key.label();
-                tab.resort();
-                self.set_status(format!("Sort by {label}"), false);
+            "sort_name" => {
+                self.active_tab_mut().sort_key = SortKey::Name;
+                self.active_tab_mut().resort();
+            }
+            "sort_size" => {
+                self.active_tab_mut().sort_key = SortKey::Size;
+                self.active_tab_mut().resort();
+            }
+            "sort_modified" => {
+                self.active_tab_mut().sort_key = SortKey::Modified;
+                self.active_tab_mut().resort();
             }
             "sort_reverse" => {
-                let tab = self.active_tab_mut();
-                tab.sort_desc = !tab.sort_desc;
-                let dir = if tab.sort_desc { "descending" } else { "ascending" };
-                tab.resort();
-                self.set_status(format!("Sort {dir}"), false);
-            }
-            "filter" => {
-                let current = self.active_tab().filter.clone();
-                self.input = Some(InputModal {
-                    kind: InputKind::Filter,
-                    prompt: "Filter folder".to_string(),
-                    value: current,
-                    cursor_selected: 0,
-                });
+                self.active_tab_mut().sort_desc = !self.active_tab_mut().sort_desc;
+                self.active_tab_mut().resort();
             }
             "search" => {
                 self.input = Some(InputModal {
                     kind: InputKind::SearchQuery,
-                    prompt: "Recursive search".to_string(),
+                    title: "Recursive Search".to_string(),
+                    prompt: "Search subfolders for:".to_string(),
                     value: String::new(),
-                    cursor_selected: 0,
+                    focus_requested: true,
                 });
             }
             "new_file" => {
                 self.input = Some(InputModal {
                     kind: InputKind::NewFile,
-                    prompt: "New file name".to_string(),
+                    title: "New File".to_string(),
+                    prompt: "File name:".to_string(),
                     value: String::new(),
-                    cursor_selected: 0,
+                    focus_requested: true,
                 });
             }
             "new_dir" => {
                 self.input = Some(InputModal {
                     kind: InputKind::NewDir,
-                    prompt: "New folder name".to_string(),
+                    title: "New Folder".to_string(),
+                    prompt: "Folder name:".to_string(),
                     value: String::new(),
-                    cursor_selected: 0,
+                    focus_requested: true,
                 });
             }
             "rename" => {
                 if let Some(entry) = self.active_tab().selected_entry().cloned() {
                     self.input = Some(InputModal {
                         kind: InputKind::Rename { target: entry.path },
-                        prompt: "Rename to".to_string(),
+                        title: "Rename".to_string(),
+                        prompt: "New name:".to_string(),
                         value: entry.name,
-                        cursor_selected: 0,
+                        focus_requested: true,
                     });
                 }
             }
             "copy_other" => self.transfer_to_other_pane(false),
             "move_other" => self.transfer_to_other_pane(true),
-            "yank" => self.yank_selected(ClipboardMode::Copy),
-            "cut" => self.yank_selected(ClipboardMode::Cut),
-            "paste" => self.paste_clipboard(),
             "undo" => self.undo_last(),
             "delete" => {
                 if let Some(entry) = self.active_tab().selected_entry().cloned() {
@@ -763,21 +805,10 @@ impl App {
                     });
                 }
             }
-            "goto" => {
-                let p = self.active_tab().path.to_string_lossy().into_owned();
-                self.input = Some(InputModal {
-                    kind: InputKind::GoToPath,
-                    prompt: "Go to path".to_string(),
-                    value: p,
-                    cursor_selected: 0,
-                });
-            }
             "refresh" => {
                 self.reload_active();
                 self.set_status("Refreshed", false);
             }
-            "help" => self.show_help = true,
-            "quit" => self.should_quit = true,
             _ => {}
         }
     }
@@ -787,16 +818,11 @@ impl App {
             return;
         };
         let val = modal.value.trim().to_string();
+        if val.is_empty() {
+            return;
+        }
         match modal.kind {
-            InputKind::Filter => {
-                self.active_tab_mut().filter = modal.value;
-                self.active_tab_mut().recompute_filter();
-                self.request_preview_if_enabled();
-            }
             InputKind::NewFile => {
-                if val.is_empty() {
-                    return;
-                }
                 let target = self.active_tab().path.join(&val);
                 match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                     Ok(_) => {
@@ -808,9 +834,6 @@ impl App {
                 }
             }
             InputKind::NewDir => {
-                if val.is_empty() {
-                    return;
-                }
                 let target = self.active_tab().path.join(&val);
                 match fs::create_dir(&target) {
                     Ok(()) => {
@@ -822,9 +845,6 @@ impl App {
                 }
             }
             InputKind::Rename { target } => {
-                if val.is_empty() {
-                    return;
-                }
                 let Some(parent) = target.parent() else {
                     return;
                 };
@@ -838,15 +858,7 @@ impl App {
                     Err(e) => self.set_status(format!("Rename failed: {e}"), true),
                 }
             }
-            InputKind::GoToPath => {
-                if !val.is_empty() {
-                    self.navigate_active(PathBuf::from(val));
-                }
-            }
             InputKind::SearchQuery => {
-                if val.is_empty() {
-                    return;
-                }
                 let root = self.active_tab().path.clone();
                 let show_hidden = self.active_tab().show_hidden;
                 let generation = self.worker.request_search(root.clone(), val.clone(), show_hidden);
@@ -855,19 +867,11 @@ impl App {
                     root,
                     query: val,
                     results: Vec::new(),
-                    selected: 0,
-                    scroll: 0,
                     loading: true,
                     last_gen: generation,
                     elapsed_ms: None,
                     capped: false,
                 };
-            }
-            InputKind::CommandPalette => {
-                let cmds = Self::filtered_palette_commands(&modal.value);
-                if let Some(cmd) = cmds.get(modal.cursor_selected) {
-                    self.execute_command(cmd.id);
-                }
             }
         }
     }

@@ -1,0 +1,1168 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin,
+    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+};
+
+use crate::app::{file_type_label, App, ClipboardMode, ConfirmModal, InputKind, InputModal, ViewMode, PALETTE_COMMANDS};
+use crate::format::{format_mode, format_size, format_time};
+use crate::fs_worker::DirEntryItem;
+use crate::sort::SortKey;
+
+// RustyFiles / Windows 11 Dark Fluent palette
+const BG_WINDOW: Color32 = Color32::from_rgb(24, 24, 28);
+const BG_SURFACE: Color32 = Color32::from_rgb(31, 31, 36);
+const BG_ELEVATED: Color32 = Color32::from_rgb(39, 39, 46);
+const BG_HOVER: Color32 = Color32::from_rgb(46, 46, 54);
+const BG_SELECTED: Color32 = Color32::from_rgb(31, 75, 122);
+const BORDER: Color32 = Color32::from_rgb(50, 50, 58);
+const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 242, 245);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 154, 166);
+const FOLDER_GOLD: Color32 = Color32::from_rgb(245, 193, 86);
+const LINK_PURPLE: Color32 = Color32::from_rgb(192, 132, 252);
+const CODE_BLUE: Color32 = Color32::from_rgb(96, 165, 250);
+const DOC_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+const MEDIA_CORAL: Color32 = Color32::from_rgb(251, 146, 60);
+const ERR_RED: Color32 = Color32::from_rgb(248, 113, 113);
+
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_WINDOW;
+    visuals.window_fill = BG_SURFACE;
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.extreme_bg_color = BG_ELEVATED;
+    visuals.faint_bg_color = Color32::from_rgb(28, 28, 33);
+    visuals.selection.bg_fill = BG_SELECTED;
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.bg_fill = BG_SELECTED;
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    ctx.set_style(style);
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dirty = self.poll_worker();
+        handle_shortcuts(self, ctx);
+
+        // Top tab bar
+        egui::TopBottomPanel::top("tab_bar")
+            .exact_height(38.0)
+            .frame(Frame::new().fill(BG_SURFACE).inner_margin(Margin::symmetric(10, 6)).stroke(Stroke::new(1.0_f32, BORDER)))
+            .show(ctx, |ui| {
+                render_tab_bar(self, ui);
+            });
+
+        // Navigation toolbar
+        egui::TopBottomPanel::top("toolbar")
+            .exact_height(42.0)
+            .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::symmetric(10, 6)).stroke(Stroke::new(1.0_f32, BORDER)))
+            .show(ctx, |ui| {
+                render_toolbar(self, ui);
+            });
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(28.0)
+            .frame(Frame::new().fill(BG_SURFACE).inner_margin(Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, BORDER)))
+            .show(ctx, |ui| {
+                render_status_bar(self, ui);
+            });
+
+        // Left sidebar (Quick Access & Drives)
+        if self.show_sidebar {
+            egui::SidePanel::left("sidebar")
+                .resizable(true)
+                .default_width(188.0)
+                .width_range(140.0..=280.0)
+                .frame(Frame::new().fill(BG_SURFACE).inner_margin(Margin::symmetric(8, 10)).stroke(Stroke::new(1.0_f32, BORDER)))
+                .show(ctx, |ui| {
+                    render_sidebar(self, ui);
+                });
+        }
+
+        // Optional right-side DirectLook Preview panel
+        if self.preview.enabled {
+            egui::SidePanel::right("preview_panel")
+                .resizable(true)
+                .default_width(320.0)
+                .width_range(220.0..=560.0)
+                .frame(Frame::new().fill(BG_SURFACE).inner_margin(Margin::symmetric(12, 10)).stroke(Stroke::new(1.0_f32, BORDER)))
+                .show(ctx, |ui| {
+                    render_preview(self, ui);
+                });
+        }
+
+        // Main file pane(s)
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(8)))
+            .show(ctx, |ui| {
+                if self.dual_pane {
+                    let avail = ui.available_size();
+                    let gap = 8.0;
+                    let each_w = ((avail.x - gap) / 2.0).max(160.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(Vec2::new(each_w, avail.y), Layout::top_down(Align::Min), |ui| {
+                            render_pane(self, ui, 0);
+                        });
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(Vec2::new(each_w, avail.y), Layout::top_down(Align::Min), |ui| {
+                            render_pane(self, ui, 1);
+                        });
+                    });
+                } else {
+                    render_pane(self, ui, 0);
+                }
+            });
+
+        // Modals / Overlays
+        render_palette_modal(self, ctx);
+        render_search_modal(self, ctx);
+        render_input_modal(self, ctx);
+        render_confirm_modal(self, ctx);
+
+        // Adaptive repaint: 0% idle CPU unless worker/toast is active
+        if self.is_busy() || dirty {
+            ctx.request_repaint_after(Duration::from_millis(24));
+        } else if self.status.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+}
+
+fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
+    let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active;
+    let text_focused = ctx.wants_keyboard_input();
+
+    ctx.input(|i| {
+        if i.key_pressed(Key::Escape) {
+            if app.palette_open {
+                app.palette_open = false;
+            } else if app.input.is_some() {
+                app.input = None;
+            } else if app.confirm.is_some() {
+                app.confirm = None;
+            } else if app.search.active {
+                app.search.active = false;
+            }
+            return;
+        }
+        if i.modifiers.command && i.key_pressed(Key::P) {
+            app.palette_open = !app.palette_open;
+            app.palette_query.clear();
+            app.palette_focus = true;
+            return;
+        }
+        if modal_open || text_focused {
+            return;
+        }
+        if i.modifiers.command && i.key_pressed(Key::T) {
+            app.new_tab();
+        } else if i.modifiers.command && i.key_pressed(Key::W) {
+            app.close_active_tab();
+        } else if i.modifiers.command && i.key_pressed(Key::F) {
+            app.execute_command("search");
+        } else if i.modifiers.command && i.key_pressed(Key::R) {
+            app.execute_command("refresh");
+        } else if i.modifiers.command && i.key_pressed(Key::Z) {
+            app.undo_last();
+        } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::N) {
+            app.execute_command("new_dir");
+        } else if i.modifiers.command && i.key_pressed(Key::N) {
+            app.execute_command("new_file");
+        } else if i.modifiers.command && i.key_pressed(Key::Backslash) {
+            app.toggle_dual_pane();
+        } else if i.modifiers.command && i.key_pressed(Key::C) {
+            if let Some(e) = app.active_tab().selected_entry() {
+                app.yank_path(e.path.clone(), ClipboardMode::Copy);
+            }
+        } else if i.modifiers.command && i.key_pressed(Key::X) {
+            if let Some(e) = app.active_tab().selected_entry() {
+                app.yank_path(e.path.clone(), ClipboardMode::Cut);
+            }
+        } else if i.modifiers.command && i.key_pressed(Key::V) {
+            app.paste_clipboard();
+        } else if i.key_pressed(Key::Space) {
+            app.toggle_preview();
+        } else if i.key_pressed(Key::F2) {
+            app.toggle_dual_pane();
+        } else if i.key_pressed(Key::F5) {
+            app.transfer_to_other_pane(false);
+        } else if i.key_pressed(Key::F6) {
+            app.transfer_to_other_pane(true);
+        } else if i.key_pressed(Key::Delete) {
+            app.execute_command("delete");
+        } else if i.key_pressed(Key::Backspace) || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft)) {
+            app.go_back();
+        } else if i.modifiers.alt && i.key_pressed(Key::ArrowUp) {
+            app.go_parent();
+        } else if i.key_pressed(Key::ArrowDown) {
+            app.active_tab_mut().move_selection(1);
+            app.request_preview_if_enabled();
+        } else if i.key_pressed(Key::ArrowUp) {
+            app.active_tab_mut().move_selection(-1);
+            app.request_preview_if_enabled();
+        } else if i.key_pressed(Key::Enter) {
+            if let Some(e) = app.active_tab().selected_entry().cloned() {
+                app.open_entry(&e);
+            }
+        } else if i.key_pressed(Key::Tab) && app.dual_pane {
+            app.active_pane = 1 - app.active_pane;
+            app.request_preview_if_enabled();
+        } else if i.key_pressed(Key::Period) && !i.modifiers.any() {
+            app.execute_command("toggle_hidden");
+        }
+    });
+}
+
+fn render_tab_bar(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal_centered(|ui| {
+        ui.label(
+            RichText::new("litefiles")
+                .strong()
+                .size(13.5)
+                .color(ACCENT),
+        );
+        ui.separator();
+
+        let pane_idx = app.active_pane;
+        let tab_count = app.panes[pane_idx].tabs.len();
+        let active_tab = app.panes[pane_idx].active_tab;
+        let mut switch_to = None;
+        let mut close_idx = None;
+
+        for idx in 0..tab_count {
+            let title = app.panes[pane_idx].tabs[idx].title();
+            let is_active = idx == active_tab;
+            let fill = if is_active { BG_ELEVATED } else { Color32::TRANSPARENT };
+            let stroke = if is_active { Stroke::new(1.0_f32, BORDER) } else { Stroke::NONE };
+
+            Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(12.5)
+                                    .color(if is_active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if resp.clicked() {
+                            switch_to = Some(idx);
+                        }
+                        if tab_count > 1 {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(12.0).color(TEXT_MUTED))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                close_idx = Some(idx);
+                            }
+                        }
+                    });
+                });
+        }
+
+        if let Some(i) = switch_to {
+            app.panes[pane_idx].active_tab = i;
+            app.request_preview_if_enabled();
+        }
+        if let Some(i) = close_idx {
+            app.close_tab_at(pane_idx, i);
+        }
+
+        if ui.small_button("+").on_hover_text("New tab (Ctrl+T)").clicked() {
+            app.new_tab();
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .selectable_label(app.palette_open, "⌘ Palette")
+                .on_hover_text("Command Palette (Ctrl+P)")
+                .clicked()
+            {
+                app.palette_open = !app.palette_open;
+                app.palette_query.clear();
+                app.palette_focus = true;
+            }
+            if ui
+                .selectable_label(app.preview.enabled, "Preview")
+                .on_hover_text("DirectLook Preview (Space)")
+                .clicked()
+            {
+                app.toggle_preview();
+            }
+            if ui
+                .selectable_label(app.dual_pane, "Dual")
+                .on_hover_text("Toggle Dual Pane (F2)")
+                .clicked()
+            {
+                app.toggle_dual_pane();
+            }
+            if ui
+                .selectable_label(app.show_sidebar, "Sidebar")
+                .on_hover_text("Toggle Quick Access Sidebar")
+                .clicked()
+            {
+                app.show_sidebar = !app.show_sidebar;
+            }
+        });
+    });
+}
+
+fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal_centered(|ui| {
+        let can_back = !app.active_tab().history_back.is_empty();
+        let can_fwd = !app.active_tab().history_forward.is_empty();
+
+        if ui.add_enabled(can_back, egui::Button::new("←")).on_hover_text("Back (Backspace)").clicked() {
+            app.go_back();
+        }
+        if ui.add_enabled(can_fwd, egui::Button::new("→")).on_hover_text("Forward").clicked() {
+            app.go_forward();
+        }
+        if ui.button("↑").on_hover_text("Up one folder (Alt+Up)").clicked() {
+            app.go_parent();
+        }
+        if ui.button("⟳").on_hover_text("Refresh (Ctrl+R)").clicked() {
+            app.reload_active();
+        }
+
+        // Address / breadcrumb bar
+        let bar_w = (ui.available_width() - 360.0).max(160.0);
+        Frame::new()
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.set_min_width(bar_w);
+                ui.set_max_width(bar_w);
+                ui.horizontal(|ui| {
+                    if app.active_tab().editing_path {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.active_tab_mut().path_input)
+                                .desired_width(bar_w - 30.0)
+                                .frame(false),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            let target = PathBuf::from(app.active_tab().path_input.trim());
+                            app.navigate_active(target);
+                        } else if resp.lost_focus() {
+                            app.active_tab_mut().editing_path = false;
+                        }
+                    } else {
+                        let current = app.active_tab().path.clone();
+                        let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+                        let mut acc = PathBuf::new();
+                        for comp in current.components() {
+                            acc.push(comp);
+                            let label = comp.as_os_str().to_string_lossy().into_owned();
+                            let display = label.trim_end_matches(['\\', '/']).to_string();
+                            crumbs.push((if display.is_empty() { label } else { display }, acc.clone()));
+                        }
+                        let mut nav_target = None;
+                        for (i, (label, path)) in crumbs.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new("›").color(TEXT_MUTED).size(12.0));
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new(label).size(12.5)).frame(false))
+                                .clicked()
+                            {
+                                nav_target = Some(path.clone());
+                            }
+                        }
+                        if let Some(p) = nav_target {
+                            app.navigate_active(p);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("✎").on_hover_text("Edit path").clicked() {
+                                let p = app.active_tab().path.to_string_lossy().into_owned();
+                                let tab = app.active_tab_mut();
+                                tab.path_input = p;
+                                tab.editing_path = true;
+                            }
+                        });
+                    }
+                });
+            });
+
+        // Live filter box
+        let mut filter_changed = false;
+        Frame::new()
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut app.active_tab_mut().filter)
+                            .hint_text("Filter folder…")
+                            .desired_width(115.0)
+                            .frame(false),
+                    );
+                    if resp.changed() {
+                        filter_changed = true;
+                    }
+                });
+            });
+        if filter_changed {
+            app.active_tab_mut().recompute_filter();
+        }
+
+        if ui.button("Search").on_hover_text("Recursive search (Ctrl+F)").clicked() {
+            app.execute_command("search");
+        }
+        if ui.button("+ Folder").on_hover_text("New folder (Ctrl+Shift+N)").clicked() {
+            app.execute_command("new_dir");
+        }
+
+        // View toggle
+        let view_label = match app.view_mode {
+            ViewMode::Details => "Grid",
+            ViewMode::Grid => "List",
+        };
+        if ui.button(view_label).on_hover_text("Switch Details / Grid view").clicked() {
+            app.execute_command("toggle_view");
+        }
+
+        // Sort menu
+        egui::ComboBox::from_id_salt("sort_key")
+            .selected_text(format!(
+                "{}{}",
+                app.active_tab().sort_key.label(),
+                if app.active_tab().sort_desc { " ↓" } else { " ↑" }
+            ))
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+                    if ui.selectable_label(app.active_tab().sort_key == key, key.label()).clicked() {
+                        app.active_tab_mut().sort_key = key;
+                        app.active_tab_mut().resort();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reverse order").clicked() {
+                    app.active_tab_mut().sort_desc = !app.active_tab_mut().sort_desc;
+                    app.active_tab_mut().resort();
+                }
+            });
+    });
+}
+
+fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
+    let active_path = app.active_tab().path.clone();
+    let mut nav_target = None;
+
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.label(RichText::new("QUICK ACCESS").size(10.5).strong().color(TEXT_MUTED));
+        ui.add_space(4.0);
+        for (label, path) in &app.quick_access {
+            let selected = &active_path == path;
+            let resp = ui.add_sized(
+                Vec2::new(ui.available_width(), 26.0),
+                egui::Button::new(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
+                )
+                .fill(if selected { BG_SELECTED } else { Color32::TRANSPARENT })
+                .corner_radius(CornerRadius::same(6)),
+            );
+            if resp.clicked() {
+                nav_target = Some(path.clone());
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.label(RichText::new("DRIVES").size(10.5).strong().color(TEXT_MUTED));
+        ui.add_space(4.0);
+        for (label, path) in &app.drives {
+            let selected = &active_path == path;
+            let resp = ui.add_sized(
+                Vec2::new(ui.available_width(), 26.0),
+                egui::Button::new(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
+                )
+                .fill(if selected { BG_SELECTED } else { Color32::TRANSPARENT })
+                .corner_radius(CornerRadius::same(6)),
+            );
+            if resp.clicked() {
+                nav_target = Some(path.clone());
+            }
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let mut hidden = app.active_tab().show_hidden;
+        if ui.checkbox(&mut hidden, "Show hidden files").changed() {
+            app.active_tab_mut().show_hidden = hidden;
+            app.reload_active();
+        }
+    });
+
+    if let Some(p) = nav_target {
+        app.navigate_active(p);
+    }
+}
+
+fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
+    let is_active_pane = app.active_pane == pane_idx;
+    let border_color = if app.dual_pane && is_active_pane { ACCENT } else { BORDER };
+
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(if app.dual_pane && is_active_pane { 1.5_f32 } else { 1.0_f32 }, border_color))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            // Optional pane header when in dual-pane mode
+            if app.dual_pane {
+                let path_str = app.panes[pane_idx].tab().path.to_string_lossy().into_owned();
+                let resp = ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(path_str)
+                            .size(11.5)
+                            .strong()
+                            .color(if is_active_pane { ACCENT } else { TEXT_MUTED }),
+                    );
+                }).response;
+                if resp.clicked() {
+                    app.active_pane = pane_idx;
+                }
+                ui.separator();
+            }
+
+            let tab = app.panes[pane_idx].tab();
+            if tab.loading {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("Loading folder…").color(TEXT_MUTED).size(13.0));
+                });
+                return;
+            }
+            if let Some(err) = &tab.error {
+                ui.colored_label(ERR_RED, err);
+                return;
+            }
+            if tab.visible_indices.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    let msg = if tab.filter.is_empty() { "This folder is empty" } else { "No items match your filter" };
+                    ui.label(RichText::new(msg).color(TEXT_MUTED).size(13.0));
+                });
+                return;
+            }
+
+            let mut clicked_idx: Option<usize> = None;
+            let mut open_entry: Option<DirEntryItem> = None;
+            let mut ctx_action: Option<(&str, DirEntryItem)> = None;
+
+            match app.view_mode {
+                ViewMode::Details => {
+                    // Column headers
+                    let avail_w = ui.available_width();
+                    let date_w = 132.0;
+                    let type_w = 88.0;
+                    let size_w = 78.0;
+                    let name_w = (avail_w - date_w - type_w - size_w - 28.0).max(120.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        ui.allocate_ui(Vec2::new(name_w, 18.0), |ui| {
+                            ui.label(RichText::new("Name").size(11.5).strong().color(TEXT_MUTED));
+                        });
+                        ui.allocate_ui(Vec2::new(date_w, 18.0), |ui| {
+                            ui.label(RichText::new("Date modified").size(11.5).strong().color(TEXT_MUTED));
+                        });
+                        ui.allocate_ui(Vec2::new(type_w, 18.0), |ui| {
+                            ui.label(RichText::new("Type").size(11.5).strong().color(TEXT_MUTED));
+                        });
+                        ui.allocate_ui(Vec2::new(size_w, 18.0), |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("Size").size(11.5).strong().color(TEXT_MUTED));
+                            });
+                        });
+                    });
+                    ui.separator();
+
+                    let row_h = 26.0;
+                    let total_rows = tab.visible_indices.len();
+                    ScrollArea::vertical()
+                        .id_salt(("pane_scroll", pane_idx))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, total_rows, |ui, range| {
+                            for row in range {
+                                let entry = &tab.entries[tab.visible_indices[row]];
+                                let selected = is_active_pane && row == tab.selected;
+
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), row_h),
+                                    Sense::click(),
+                                );
+                                if ui.is_rect_visible(rect) {
+                                    let bg = if selected {
+                                        BG_SELECTED
+                                    } else if resp.hovered() {
+                                        BG_HOVER
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+                                    }
+                                    if selected {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            Stroke::new(1.0_f32, ACCENT.linear_multiply(0.5)),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+
+                                    // Vector icon
+                                    let icon_rect = Rect::from_center_size(
+                                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                                        Vec2::new(15.0, 14.0),
+                                    );
+                                    draw_entry_icon(ui.painter(), icon_rect, entry);
+
+                                    let name_color = if entry.is_hidden {
+                                        TEXT_MUTED
+                                    } else if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_PRIMARY
+                                    };
+                                    let font = FontId::proportional(12.5);
+                                    let mut x = rect.left() + 28.0;
+
+                                    let name_clip = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(name_w, row_h));
+                                    ui.painter().with_clip_rect(name_clip).text(
+                                        Pos2::new(x, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &entry.name,
+                                        font.clone(),
+                                        name_color,
+                                    );
+                                    x += name_w + 6.0;
+
+                                    ui.painter().text(
+                                        Pos2::new(x, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format_time(entry.modified),
+                                        FontId::monospace(11.0),
+                                        TEXT_MUTED,
+                                    );
+                                    x += date_w + 6.0;
+
+                                    ui.painter().text(
+                                        Pos2::new(x, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        file_type_label(entry),
+                                        FontId::proportional(11.5),
+                                        TEXT_MUTED,
+                                    );
+
+                                    if !entry.is_dir {
+                                        ui.painter().text(
+                                            Pos2::new(rect.right() - 8.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            format_size(entry.size),
+                                            FontId::monospace(11.0),
+                                            TEXT_MUTED,
+                                        );
+                                    }
+                                }
+
+                                if resp.clicked() {
+                                    clicked_idx = Some(row);
+                                }
+                                if resp.double_clicked() {
+                                    clicked_idx = Some(row);
+                                    open_entry = Some(entry.clone());
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Open").clicked() {
+                                        ctx_action = Some(("open", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Preview (Space)").clicked() {
+                                        ctx_action = Some(("preview", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Copy").clicked() {
+                                        ctx_action = Some(("copy", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Cut").clicked() {
+                                        ctx_action = Some(("cut", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Paste here").clicked() {
+                                        ctx_action = Some(("paste", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Rename").clicked() {
+                                        ctx_action = Some(("rename", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy path").clicked() {
+                                        ui.ctx().copy_text(entry.path.to_string_lossy().into_owned());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(RichText::new("Delete").color(ERR_RED)).clicked() {
+                                        ctx_action = Some(("delete", entry.clone()));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        });
+                }
+                ViewMode::Grid => {
+                    let card_w = 112.0;
+                    let card_h = 92.0;
+                    let cols = (ui.available_width() / (card_w + 8.0)).floor().max(1.0) as usize;
+                    let total_items = tab.visible_indices.len();
+                    let total_rows = (total_items + cols - 1) / cols;
+
+                    ScrollArea::vertical()
+                        .id_salt(("grid_scroll", pane_idx))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, card_h + 8.0, total_rows, |ui, range| {
+                            for r in range {
+                                ui.horizontal(|ui| {
+                                    for c in 0..cols {
+                                        let idx = r * cols + c;
+                                        if idx >= total_items {
+                                            break;
+                                        }
+                                        let entry = &tab.entries[tab.visible_indices[idx]];
+                                        let selected = is_active_pane && idx == tab.selected;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(card_w, card_h),
+                                            Sense::click(),
+                                        );
+                                        if ui.is_rect_visible(rect) {
+                                            let bg = if selected {
+                                                BG_SELECTED
+                                            } else if resp.hovered() {
+                                                BG_HOVER
+                                            } else {
+                                                BG_ELEVATED
+                                            };
+                                            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                                            let icon_rect = Rect::from_center_size(
+                                                Pos2::new(rect.center().x, rect.top() + 30.0),
+                                                Vec2::new(32.0, 28.0),
+                                            );
+                                            draw_entry_icon(ui.painter(), icon_rect, entry);
+                                            let short_name = truncate_label(&entry.name, 14);
+                                            ui.painter().text(
+                                                Pos2::new(rect.center().x, rect.bottom() - 22.0),
+                                                Align2::CENTER_CENTER,
+                                                short_name,
+                                                FontId::proportional(11.5),
+                                                TEXT_PRIMARY,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            clicked_idx = Some(idx);
+                                        }
+                                        if resp.double_clicked() {
+                                            clicked_idx = Some(idx);
+                                            open_entry = Some(entry.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
+
+            if let Some(row) = clicked_idx {
+                app.active_pane = pane_idx;
+                app.panes[pane_idx].tab_mut().selected = row;
+                app.request_preview_if_enabled();
+            }
+            if let Some(e) = open_entry {
+                app.open_entry(&e);
+            }
+            if let Some((action, e)) = ctx_action {
+                match action {
+                    "open" => app.open_entry(&e),
+                    "preview" => {
+                        app.preview.enabled = true;
+                        app.request_preview_if_enabled();
+                    }
+                    "copy" => app.yank_path(e.path, ClipboardMode::Copy),
+                    "cut" => app.yank_path(e.path, ClipboardMode::Cut),
+                    "paste" => app.paste_clipboard(),
+                    "rename" => {
+                        app.input = Some(InputModal {
+                            kind: InputKind::Rename { target: e.path },
+                            title: "Rename".to_string(),
+                            prompt: "New name:".to_string(),
+                            value: e.name,
+                            focus_requested: true,
+                        });
+                    }
+                    "delete" => {
+                        app.confirm = Some(ConfirmModal {
+                            title: "Confirm Delete".to_string(),
+                            message: format!("Permanently delete '{}'?", e.name),
+                            delete_target: e.path,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+}
+
+fn draw_entry_icon(painter: &Painter, rect: Rect, entry: &DirEntryItem) {
+    if entry.is_dir {
+        let color = if entry.is_hidden { FOLDER_GOLD.linear_multiply(0.55) } else { FOLDER_GOLD };
+        let tab = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.left() + rect.width() * 0.45, rect.top() + rect.height() * 0.35),
+        );
+        let body = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + rect.height() * 0.2),
+            rect.max,
+        );
+        painter.rect_filled(tab, CornerRadius::same(2), color);
+        painter.rect_filled(body, CornerRadius::same(2), color);
+        return;
+    }
+
+    let color = if entry.is_symlink {
+        LINK_PURPLE
+    } else {
+        match entry.path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("rs" | "py" | "js" | "ts" | "c" | "cpp" | "go" | "json" | "toml" | "yaml" | "html" | "css") => CODE_BLUE,
+            Some("txt" | "md" | "doc" | "docx" | "pdf" | "csv" | "xlsx") => DOC_GREEN,
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "mp4" | "mkv" | "mp3" | "wav" | "zip" | "7z" | "rar") => MEDIA_CORAL,
+            _ => TEXT_MUTED,
+        }
+    };
+    let doc = Rect::from_min_max(
+        Pos2::new(rect.left() + rect.width() * 0.12, rect.top()),
+        Pos2::new(rect.right() - rect.width() * 0.12, rect.bottom()),
+    );
+    painter.rect_filled(doc, CornerRadius::same(2), color.linear_multiply(0.85));
+}
+
+fn render_preview(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("DirectLook Preview").strong().size(13.0).color(ACCENT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.small_button("×").clicked() {
+                app.preview.enabled = false;
+            }
+        });
+    });
+    ui.separator();
+
+    if app.preview.loading {
+        ui.label(RichText::new("Loading preview…").color(TEXT_MUTED));
+        return;
+    }
+    let Some(data) = &app.preview.data else {
+        ui.label(RichText::new("Select an item to preview").color(TEXT_MUTED));
+        return;
+    };
+
+    let name = data
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| data.path.to_string_lossy().into_owned());
+    ui.label(RichText::new(name).strong().size(14.0));
+    ui.label(
+        RichText::new(format!(
+            "{}  •  {}  •  {}",
+            format_mode(data.mode, data.is_dir, data.is_symlink),
+            format_size(data.size),
+            format_time(data.modified)
+        ))
+        .size(11.0)
+        .color(TEXT_MUTED),
+    );
+    if data.truncated {
+        ui.label(RichText::new("Preview capped at 32 KB").size(11.0).color(FOLDER_GOLD));
+    }
+    ui.add_space(6.0);
+    ui.separator();
+
+    ScrollArea::both().id_salt("preview_scroll").show(ui, |ui| {
+        if let Some(err) = &data.error {
+            ui.colored_label(ERR_RED, err);
+        } else if data.is_binary {
+            ui.label(RichText::new("Binary file — text preview skipped.").color(FOLDER_GOLD));
+        } else {
+            let text = data.lines.join("\n");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text).font(FontId::monospace(11.5)).color(TEXT_PRIMARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        }
+    });
+}
+
+fn render_status_bar(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal_centered(|ui| {
+        if let Some((msg, _, is_err)) = &app.status {
+            ui.label(RichText::new(msg).size(11.5).color(if *is_err { ERR_RED } else { DOC_GREEN }));
+        } else {
+            let tab = app.active_tab();
+            ui.label(
+                RichText::new(format!("{} items", tab.visible_indices.len()))
+                    .size(11.5)
+                    .color(TEXT_PRIMARY),
+            );
+            if let Some(e) = tab.selected_entry() {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{}  {}", format_mode(e.mode, e.is_dir, e.is_symlink), format_size(e.size)))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+            if let Some(ms) = tab.last_load_ms {
+                ui.separator();
+                ui.label(RichText::new(format!("{ms} ms")).size(11.5).color(TEXT_MUTED));
+            }
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !app.undo_stack.is_empty() && ui.small_button("Undo (Ctrl+Z)").clicked() {
+                app.undo_last();
+            }
+            if let Some(clip) = &app.clipboard {
+                let kind = match clip.mode {
+                    ClipboardMode::Copy => "COPY",
+                    ClipboardMode::Cut => "CUT",
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{kind}: {}",
+                        clip.path.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                    .size(11.0)
+                    .color(FOLDER_GOLD),
+                );
+            }
+        });
+    });
+}
+
+fn render_palette_modal(app: &mut App, ctx: &egui::Context) {
+    if !app.palette_open {
+        return;
+    }
+    let mut exec_id: Option<&'static str> = None;
+    egui::Window::new("Command Palette")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
+        .fixed_size(Vec2::new(420.0, 320.0))
+        .show(ctx, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.palette_query)
+                    .hint_text("Type a command…")
+                    .desired_width(f32::INFINITY),
+            );
+            if app.palette_focus {
+                resp.request_focus();
+                app.palette_focus = false;
+            }
+            ui.separator();
+            let q = app.palette_query.trim().to_ascii_lowercase();
+            ScrollArea::vertical().show(ui, |ui| {
+                for cmd in PALETTE_COMMANDS {
+                    if !q.is_empty()
+                        && !cmd.label.to_ascii_lowercase().contains(&q)
+                        && !cmd.id.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(cmd.label).clicked() {
+                            exec_id = Some(cmd.id);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(cmd.shortcut).size(11.0).color(TEXT_MUTED));
+                        });
+                    });
+                }
+            });
+        });
+    if let Some(id) = exec_id {
+        app.palette_open = false;
+        app.execute_command(id);
+    }
+}
+
+fn render_search_modal(app: &mut App, ctx: &egui::Context) {
+    if !app.search.active {
+        return;
+    }
+    let mut jump_to: Option<PathBuf> = None;
+    let mut close = false;
+    let title = if app.search.loading {
+        format!("Searching '{}'…", app.search.query)
+    } else {
+        let cap = if app.search.capped { "+" } else { "" };
+        format!(
+            "Search '{}' — {}{} matches ({} ms)",
+            app.search.query,
+            app.search.results.len(),
+            cap,
+            app.search.elapsed_ms.unwrap_or(0)
+        )
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(620.0, 420.0))
+        .show(ctx, |ui| {
+            ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                if app.search.results.is_empty() && !app.search.loading {
+                    ui.label(RichText::new("No matches found").color(TEXT_MUTED));
+                }
+                for path in &app.search.results {
+                    let rel = path.strip_prefix(&app.search.root).unwrap_or(path);
+                    if ui.selectable_label(false, rel.to_string_lossy()).clicked() {
+                        jump_to = Some(path.clone());
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+    if let Some(target) = jump_to {
+        app.search.active = false;
+        if target.is_dir() {
+            app.navigate_active(target);
+        } else if let Some(parent) = target.parent() {
+            app.navigate_active(parent.to_path_buf());
+        }
+    } else if close {
+        app.search.active = false;
+    }
+}
+
+fn render_input_modal(app: &mut App, ctx: &egui::Context) {
+    let Some(mut modal) = app.input.take() else {
+        return;
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new(&modal.title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(360.0, 120.0))
+        .show(ctx, |ui| {
+            ui.label(&modal.prompt);
+            let resp = ui.add(egui::TextEdit::singleline(&mut modal.value).desired_width(f32::INFINITY));
+            if modal.focus_requested {
+                resp.request_focus();
+                modal.focus_requested = false;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                submit = true;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if submit {
+        app.input = Some(modal);
+        app.submit_input();
+    } else if !cancel {
+        app.input = Some(modal);
+    }
+}
+
+fn render_confirm_modal(app: &mut App, ctx: &egui::Context) {
+    let Some(confirm) = app.confirm.clone() else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut cancel = false;
+    egui::Window::new(&confirm.title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(340.0, 110.0))
+        .show(ctx, |ui| {
+            ui.label(&confirm.message);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Delete").color(ERR_RED)).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirmed {
+        app.confirm = None;
+        app.delete_confirmed(&confirm.delete_target);
+    } else if cancel {
+        app.confirm = None;
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}

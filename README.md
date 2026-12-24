@@ -55,7 +55,7 @@ Built-in zero-dependency global hotkey daemon (uses Win32 `RegisterHotKey` direc
 
 > **Note:** Windows 11 reserves `Win+A` for **Quick Settings** by default. If Windows blocks `RegisterHotKey`, you can override `Win+A` cleanly with [AutoHotkey v2](https://www.autohotkey.com/):
 > ```ahk
-> #a::Run 'wt.exe -- "C:\path\to\litefiles-windows-x86_64.exe"'
+> #a::Run '"C:\path\to\litefiles-windows-x86_64.exe"'
 > ```
 > Or remap `Win+A` to run `litefiles` using Microsoft **PowerToys Keyboard Manager**.
 

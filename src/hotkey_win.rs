@@ -83,14 +83,7 @@ mod imp {
                 break;
             }
             if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
-                // Launch in Windows Terminal if present, otherwise spawn litefiles directly.
-                let wt = Command::new("wt.exe")
-                    .arg("--")
-                    .arg(&exe)
-                    .spawn();
-                if wt.is_err() {
-                    let _ = Command::new(&exe).spawn();
-                }
+                let _ = Command::new(&exe).spawn();
             }
         }
 

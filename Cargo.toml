@@ -1,13 +1,15 @@
 [package]
 name = "litefiles"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Ultra-lightweight, non-blocking Rust file manager inspired by RustyFiles"
+description = "Ultra-lightweight pure-Rust desktop file manager inspired by RustyFiles"
 license = "MIT"
 
 [dependencies]
-crossterm = "0.28"
-ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 
 [profile.release]
 opt-level = 3
