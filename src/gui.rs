@@ -6,9 +6,12 @@ use eframe::egui::{
     Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 
-use crate::app::{file_type_label, App, ClipboardMode, ConfirmModal, InputKind, InputModal, ViewMode, PALETTE_COMMANDS};
+use crate::app::{
+    file_type_label, open_with_system, App, ClipboardMode, ConfirmModal, InputKind, InputModal,
+    QuickIcon, QuickItem, ViewMode, PALETTE_COMMANDS,
+};
 use crate::format::{format_mode, format_size, format_time};
-use crate::fs_worker::DirEntryItem;
+use crate::fs_worker::{DirEntryItem, PreviewKind};
 use crate::sort::SortKey;
 
 // RustyFiles / Windows 11 Dark Fluent palette
@@ -335,21 +338,68 @@ fn render_tab_bar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+fn icon_nav_button(ui: &mut egui::Ui, enabled: bool, tooltip: &str, kind: &str) -> bool {
+    let size = Vec2::new(26.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let bg = if enabled && resp.hovered() {
+        BG_HOVER
+    } else if enabled {
+        BG_ELEVATED
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED.linear_multiply(0.45) };
+    let c = rect.center();
+    let p = ui.painter();
+    let s = Stroke::new(1.7_f32, color);
+    match kind {
+        "back" => {
+            p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x - 5.0, c.y)], s);
+            p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x - 1.0, c.y - 4.0)], s);
+            p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x - 1.0, c.y + 4.0)], s);
+        }
+        "fwd" => {
+            p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], s);
+            p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x + 1.0, c.y - 4.0)], s);
+            p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x + 1.0, c.y + 4.0)], s);
+        }
+        "up" => {
+            p.line_segment([Pos2::new(c.x, c.y + 5.0), Pos2::new(c.x, c.y - 5.0)], s);
+            p.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x - 4.0, c.y - 1.0)], s);
+            p.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x + 4.0, c.y - 1.0)], s);
+        }
+        "refresh" => {
+            let r = 5.0_f32;
+            let mut pts = Vec::new();
+            for i in 0..=14 {
+                let a = (i as f32 / 14.0) * std::f32::consts::PI * 1.65 - 0.6;
+                pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(egui::Shape::line(pts, s));
+            p.line_segment([Pos2::new(c.x + 2.0, c.y - 5.0), Pos2::new(c.x + 5.5, c.y - 3.0)], s);
+            p.line_segment([Pos2::new(c.x + 5.5, c.y - 3.0), Pos2::new(c.x + 3.0, c.y - 0.5)], s);
+        }
+        _ => {}
+    }
+    resp.on_hover_text(tooltip).clicked() && enabled
+}
+
 fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal_centered(|ui| {
         let can_back = !app.active_tab().history_back.is_empty();
         let can_fwd = !app.active_tab().history_forward.is_empty();
 
-        if ui.add_enabled(can_back, egui::Button::new("←")).on_hover_text("Back (Backspace)").clicked() {
+        if icon_nav_button(ui, can_back, "Back (Backspace)", "back") {
             app.go_back();
         }
-        if ui.add_enabled(can_fwd, egui::Button::new("→")).on_hover_text("Forward").clicked() {
+        if icon_nav_button(ui, can_fwd, "Forward", "fwd") {
             app.go_forward();
         }
-        if ui.button("↑").on_hover_text("Up one folder (Alt+Up)").clicked() {
+        if icon_nav_button(ui, true, "Up one folder (Alt+Up)", "up") {
             app.go_parent();
         }
-        if ui.button("⟳").on_hover_text("Refresh (Ctrl+R)").clicked() {
+        if icon_nav_button(ui, true, "Refresh (Ctrl+R)", "refresh") {
             app.reload_active();
         }
 
@@ -382,9 +432,15 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
                         let mut acc = PathBuf::new();
                         for comp in current.components() {
                             acc.push(comp);
-                            let label = comp.as_os_str().to_string_lossy().into_owned();
-                            let display = label.trim_end_matches(['\\', '/']).to_string();
-                            crumbs.push((if display.is_empty() { label } else { display }, acc.clone()));
+                            let raw = comp.as_os_str().to_string_lossy().into_owned();
+                            if raw == "\\" || raw == "/" {
+                                if crumbs.is_empty() {
+                                    crumbs.push((raw, acc.clone()));
+                                }
+                                continue;
+                            }
+                            let display = raw.trim_end_matches(['\\', '/']).to_string();
+                            crumbs.push((display, acc.clone()));
                         }
                         let mut nav_target = None;
                         for (i, (label, path)) in crumbs.iter().enumerate() {
@@ -402,7 +458,7 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
                             app.navigate_active(p);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✎").on_hover_text("Edit path").clicked() {
+                            if ui.small_button("Edit").on_hover_text("Edit path").clicked() {
                                 let p = app.active_tab().path.to_string_lossy().into_owned();
                                 let tab = app.active_tab_mut();
                                 tab.path_input = p;
@@ -477,6 +533,138 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+fn draw_quick_icon(painter: &Painter, rect: Rect, icon: QuickIcon) {
+    let c = rect.center();
+    match icon {
+        QuickIcon::Home => {
+            let color = Color32::from_rgb(245, 193, 86);
+            painter.add(egui::Shape::convex_polygon(
+                vec![Pos2::new(c.x, rect.top()), Pos2::new(rect.right(), c.y), Pos2::new(rect.left(), c.y)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left() + 2.0, c.y - 1.0), Pos2::new(rect.right() - 2.0, rect.bottom())),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        QuickIcon::OneDrive => {
+            let color = Color32::from_rgb(56, 189, 248);
+            painter.circle_filled(Pos2::new(c.x - 3.0, c.y + 1.0), 4.0, color);
+            painter.circle_filled(Pos2::new(c.x + 1.5, c.y - 1.5), 4.5, color);
+            painter.circle_filled(Pos2::new(c.x + 4.5, c.y + 1.5), 3.3, color);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(c.x - 5.0, c.y + 1.0), Pos2::new(c.x + 6.0, c.y + 5.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        QuickIcon::Desktop => {
+            let color = Color32::from_rgb(96, 165, 250);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.0), Pos2::new(rect.right(), rect.bottom() - 3.0)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 4.0, rect.bottom() - 0.5), Pos2::new(c.x + 4.0, rect.bottom() - 0.5)],
+                Stroke::new(2.0_f32, color),
+            );
+        }
+        QuickIcon::Downloads => {
+            let color = Color32::from_rgb(74, 222, 128);
+            let s = Stroke::new(2.0_f32, color);
+            painter.line_segment([Pos2::new(c.x, rect.top() + 1.0), Pos2::new(c.x, rect.bottom() - 4.0)], s);
+            painter.line_segment([Pos2::new(c.x - 4.0, c.y), Pos2::new(c.x, rect.bottom() - 3.0)], s);
+            painter.line_segment([Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x, rect.bottom() - 3.0)], s);
+            painter.line_segment([Pos2::new(rect.left() + 1.0, rect.bottom() - 0.5), Pos2::new(rect.right() - 1.0, rect.bottom() - 0.5)], s);
+        }
+        QuickIcon::Documents => {
+            let color = Color32::from_rgb(148, 163, 184);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left() + 2.0, rect.top()), Pos2::new(rect.right() - 2.0, rect.bottom())),
+                CornerRadius::same(2),
+                color,
+            );
+            let ls = Stroke::new(1.0_f32, BG_SURFACE);
+            painter.line_segment([Pos2::new(rect.left() + 4.5, c.y - 2.0), Pos2::new(rect.right() - 4.5, c.y - 2.0)], ls);
+            painter.line_segment([Pos2::new(rect.left() + 4.5, c.y + 1.5), Pos2::new(rect.right() - 4.5, c.y + 1.5)], ls);
+        }
+        QuickIcon::Pictures => {
+            let color = Color32::from_rgb(52, 211, 153);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.5), Pos2::new(rect.right(), rect.bottom() - 1.5)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.circle_filled(Pos2::new(rect.left() + 4.5, rect.top() + 5.0), 1.8, Color32::from_rgb(254, 240, 138));
+        }
+        QuickIcon::Videos => {
+            let color = Color32::from_rgb(192, 132, 252);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 2.0), Pos2::new(rect.right(), rect.bottom() - 2.0)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![Pos2::new(c.x - 2.0, c.y - 3.0), Pos2::new(c.x + 3.5, c.y), Pos2::new(c.x - 2.0, c.y + 3.0)],
+                BG_SURFACE,
+                Stroke::NONE,
+            ));
+        }
+        QuickIcon::Music => {
+            let color = Color32::from_rgb(251, 146, 60);
+            painter.circle_filled(Pos2::new(c.x - 3.0, rect.bottom() - 3.0), 2.8, color);
+            painter.circle_filled(Pos2::new(c.x + 3.5, rect.bottom() - 4.0), 2.5, color);
+            let s = Stroke::new(1.8_f32, color);
+            painter.line_segment([Pos2::new(c.x - 0.5, rect.bottom() - 3.0), Pos2::new(c.x - 0.5, rect.top() + 2.0)], s);
+            painter.line_segment([Pos2::new(c.x + 5.5, rect.bottom() - 4.0), Pos2::new(c.x + 5.5, rect.top() + 1.0)], s);
+            painter.line_segment([Pos2::new(c.x - 0.5, rect.top() + 2.0), Pos2::new(c.x + 5.5, rect.top() + 1.0)], s);
+        }
+        QuickIcon::Recent => {
+            let color = Color32::from_rgb(129, 140, 248);
+            painter.circle_stroke(c, 6.0, Stroke::new(1.6_f32, color));
+            let s = Stroke::new(1.5_f32, color);
+            painter.line_segment([c, Pos2::new(c.x, c.y - 3.5)], s);
+            painter.line_segment([c, Pos2::new(c.x + 3.0, c.y + 1.0)], s);
+        }
+        QuickIcon::Drive => {
+            let color = Color32::from_rgb(156, 163, 175);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 3.0), Pos2::new(rect.right(), rect.bottom() - 2.0)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.circle_filled(Pos2::new(rect.right() - 3.5, c.y + 2.0), 1.3, Color32::from_rgb(74, 222, 128));
+        }
+    }
+}
+
+fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    let bg = if selected {
+        BG_SELECTED
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 14.0, rect.center().y), Vec2::new(14.0, 14.0));
+    draw_quick_icon(ui.painter(), icon_rect, item.icon);
+    ui.painter().text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        &item.label,
+        FontId::proportional(12.5),
+        if selected { Color32::WHITE } else { TEXT_PRIMARY },
+    );
+    resp.clicked()
+}
+
 fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     let active_path = app.active_tab().path.clone();
     let mut nav_target = None;
@@ -484,40 +672,18 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("QUICK ACCESS").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
-        for (label, path) in &app.quick_access {
-            let selected = &active_path == path;
-            let resp = ui.add_sized(
-                Vec2::new(ui.available_width(), 26.0),
-                egui::Button::new(
-                    RichText::new(label)
-                        .size(12.5)
-                        .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
-                )
-                .fill(if selected { BG_SELECTED } else { Color32::TRANSPARENT })
-                .corner_radius(CornerRadius::same(6)),
-            );
-            if resp.clicked() {
-                nav_target = Some(path.clone());
+        for item in &app.quick_access {
+            if sidebar_row(ui, item, active_path == item.path) {
+                nav_target = Some(item.path.clone());
             }
         }
 
         ui.add_space(12.0);
         ui.label(RichText::new("DRIVES").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
-        for (label, path) in &app.drives {
-            let selected = &active_path == path;
-            let resp = ui.add_sized(
-                Vec2::new(ui.available_width(), 26.0),
-                egui::Button::new(
-                    RichText::new(label)
-                        .size(12.5)
-                        .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
-                )
-                .fill(if selected { BG_SELECTED } else { Color32::TRANSPARENT })
-                .corner_radius(CornerRadius::same(6)),
-            );
-            if resp.clicked() {
-                nav_target = Some(path.clone());
+        for item in &app.drives {
+            if sidebar_row(ui, item, active_path == item.path) {
+                nav_target = Some(item.path.clone());
             }
         }
 
@@ -899,7 +1065,7 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let Some(data) = &app.preview.data else {
-        ui.label(RichText::new("Select an item to preview").color(TEXT_MUTED));
+        ui.label(RichText::new("Select any file or folder to preview").color(TEXT_MUTED));
         return;
     };
 
@@ -919,27 +1085,161 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
         .size(11.0)
         .color(TEXT_MUTED),
     );
-    if data.truncated {
-        ui.label(RichText::new("Preview capped at 32 KB").size(11.0).color(FOLDER_GOLD));
+
+    if !data.is_dir {
+        ui.add_space(4.0);
+        if ui.button("Open in default app").clicked() {
+            let p = data.path.clone();
+            if let Err(e) = open_with_system(&p) {
+                app.set_status(e, true);
+                return;
+            }
+        }
     }
+
     ui.add_space(6.0);
     ui.separator();
 
-    ScrollArea::both().id_salt("preview_scroll").show(ui, |ui| {
-        if let Some(err) = &data.error {
-            ui.colored_label(ERR_RED, err);
-        } else if data.is_binary {
-            ui.label(RichText::new("Binary file — text preview skipped.").color(FOLDER_GOLD));
-        } else {
-            let text = data.lines.join("\n");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text).font(FontId::monospace(11.5)).color(TEXT_PRIMARY),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+    // Clone path for image texture cache key
+    let data_path = data.path.clone();
+    let kind_ref = &data.kind;
+
+    match kind_ref {
+        PreviewKind::Image { orig_w, orig_h, thumb_w, thumb_h, rgba } => {
+            ui.label(
+                RichText::new(format!("Image  •  {orig_w} × {orig_h} px"))
+                    .size(11.5)
+                    .color(DOC_GREEN),
             );
+            ui.add_space(6.0);
+            let needs_upload = app
+                .preview
+                .texture
+                .as_ref()
+                .map(|(p, _)| p != &data_path)
+                .unwrap_or(true);
+            if needs_upload {
+                let color_image = egui::ColorImage::from_rgba_unmultiplied([*thumb_w, *thumb_h], rgba);
+                let tex = ui.ctx().load_texture("preview_img", color_image, egui::TextureOptions::LINEAR);
+                app.preview.texture = Some((data_path, tex));
+            }
+            if let Some((_, tex)) = &app.preview.texture {
+                let avail_w = ui.available_width().max(80.0);
+                let scale = (avail_w / (*thumb_w as f32)).min(1.0);
+                let draw_size = Vec2::new((*thumb_w as f32) * scale, (*thumb_h as f32) * scale);
+                ui.image((tex.id(), draw_size));
+            }
         }
-    });
+        PreviewKind::Pdf { version, approx_pages } => {
+            Frame::new()
+                .fill(BG_ELEVATED)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("PDF Document").strong().size(13.5).color(MEDIA_CORAL));
+                    ui.add_space(4.0);
+                    ui.label(format!("PDF version: {version}"));
+                    if *approx_pages > 0 {
+                        ui.label(format!("Estimated pages: ~{approx_pages}"));
+                    }
+                    ui.label(format!("File size: {}", format_size(data.size)));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Click \"Open in default app\" above to view full PDF pages.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+        }
+        PreviewKind::ZipArchive { entries, total_count } => {
+            ui.label(
+                RichText::new(format!("Archive / Package  •  {total_count} entries"))
+                    .size(11.5)
+                    .color(FOLDER_GOLD),
+            );
+            ui.add_space(4.0);
+            ScrollArea::vertical().id_salt("zip_preview_scroll").show(ui, |ui| {
+                for (entry_name, sz) in entries {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(entry_name)
+                                .font(FontId::monospace(11.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format_size(*sz))
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                }
+                if *total_count > entries.len() {
+                    ui.label(
+                        RichText::new(format!("… and {} more entries", total_count - entries.len()))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+        }
+        PreviewKind::Directory { entries, total_count, truncated } => {
+            ui.label(
+                RichText::new(format!("Folder  •  {total_count} items"))
+                    .size(11.5)
+                    .color(FOLDER_GOLD),
+            );
+            ui.add_space(4.0);
+            ScrollArea::vertical().id_salt("dir_preview_scroll").show(ui, |ui| {
+                for entry_name in entries {
+                    let color = if entry_name.ends_with('/') { FOLDER_GOLD } else { TEXT_PRIMARY };
+                    ui.label(RichText::new(entry_name).size(12.0).color(color));
+                }
+                if *truncated {
+                    ui.label(
+                        RichText::new(format!("… and {} more items", total_count - entries.len()))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+        }
+        PreviewKind::Text { lines, truncated } => {
+            if *truncated {
+                ui.label(RichText::new("Showing first 64 KB").size(11.0).color(FOLDER_GOLD));
+            }
+            ScrollArea::both().id_salt("text_preview_scroll").show(ui, |ui| {
+                let text = lines.join("\n");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text).font(FontId::monospace(11.5)).color(TEXT_PRIMARY),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+        }
+        PreviewKind::BinaryHex { magic_desc, hex_lines } => {
+            ui.label(
+                RichText::new(format!("{magic_desc}  •  Hex Preview (first 512 bytes)"))
+                    .size(11.5)
+                    .color(CODE_BLUE),
+            );
+            ui.add_space(4.0);
+            ScrollArea::both().id_salt("hex_preview_scroll").show(ui, |ui| {
+                let text = hex_lines.join("\n");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text).font(FontId::monospace(10.5)).color(TEXT_MUTED),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+        }
+        PreviewKind::Error(err) => {
+            ui.colored_label(ERR_RED, err);
+        }
+    }
 }
 
 fn render_status_bar(app: &mut App, ui: &mut egui::Ui) {

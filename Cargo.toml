@@ -1,12 +1,13 @@
 [package]
 name = "litefiles"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Ultra-lightweight pure-Rust desktop file manager inspired by RustyFiles"
 license = "MIT"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [target.'cfg(unix)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

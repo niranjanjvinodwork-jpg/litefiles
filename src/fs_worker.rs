@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -47,17 +47,47 @@ pub enum WorkerRequest {
 }
 
 #[derive(Debug)]
+pub enum PreviewKind {
+    Image {
+        orig_w: u32,
+        orig_h: u32,
+        thumb_w: usize,
+        thumb_h: usize,
+        rgba: Vec<u8>,
+    },
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    Directory {
+        entries: Vec<String>,
+        total_count: usize,
+        truncated: bool,
+    },
+    ZipArchive {
+        entries: Vec<(String, u64)>,
+        total_count: usize,
+    },
+    Pdf {
+        version: String,
+        approx_pages: usize,
+    },
+    BinaryHex {
+        magic_desc: String,
+        hex_lines: Vec<String>,
+    },
+    Error(String),
+}
+
+#[derive(Debug)]
 pub struct PreviewData {
     pub path: PathBuf,
-    pub lines: Vec<String>,
+    pub kind: PreviewKind,
     pub is_dir: bool,
-    pub is_binary: bool,
-    pub truncated: bool,
+    pub is_symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub mode: u32,
-    pub is_symlink: bool,
-    pub error: Option<String>,
 }
 
 pub enum WorkerResponse {
@@ -278,7 +308,7 @@ pub fn read_dir_sorted(
         };
         let os_name = entry.file_name();
         let name = os_name.to_string_lossy().into_owned();
-        let is_hidden = name.starts_with('.');
+        let is_hidden = is_hidden_entry(&entry.path(), &name);
         if is_hidden && !show_hidden {
             continue;
         }
@@ -323,9 +353,25 @@ pub fn read_dir_sorted(
     Ok(items)
 }
 
+#[cfg(windows)]
+fn is_hidden_entry(path: &Path, name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    if name.starts_with('.') {
+        return true;
+    }
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_hidden_entry(_path: &Path, name: &str) -> bool {
+    name.starts_with('.')
+}
+
 pub fn sort_entries(entries: &mut [DirEntryItem], sort_key: SortKey, sort_desc: bool) {
     entries.sort_unstable_by(|a, b| {
-        // Folders always come first for fast scanning (matches RustyFiles / Explorer)
         match (a.is_dir, b.is_dir) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
@@ -349,15 +395,12 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         Err(e) => {
             return PreviewData {
                 path: path.to_path_buf(),
-                lines: vec![],
+                kind: PreviewKind::Error(e.to_string()),
                 is_dir: false,
-                is_binary: false,
-                truncated: false,
+                is_symlink: false,
                 size: 0,
                 modified: None,
                 mode: 0,
-                is_symlink: false,
-                error: Some(e.to_string()),
             };
         }
     };
@@ -380,68 +423,119 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     let mode = 0;
 
     if is_dir {
-        let mut lines = Vec::new();
-        let mut truncated = false;
-        match fs::read_dir(path) {
+        let kind = match fs::read_dir(path) {
             Ok(rd) => {
-                for (idx, item) in rd.flatten().enumerate() {
-                    if idx >= 40 {
-                        truncated = true;
-                        break;
+                let mut entries = Vec::new();
+                let mut total_count = 0usize;
+                for item in rd.flatten() {
+                    total_count += 1;
+                    if entries.len() < 60 {
+                        let name = item.file_name().to_string_lossy().into_owned();
+                        let tag = item
+                            .file_type()
+                            .ok()
+                            .map(|t| if t.is_dir() { "/" } else { "" })
+                            .unwrap_or("");
+                        entries.push(format!("{name}{tag}"));
                     }
-                    let name = item.file_name().to_string_lossy().into_owned();
-                    let tag = item
-                        .file_type()
-                        .ok()
-                        .map(|t| if t.is_dir() { "/" } else { "" })
-                        .unwrap_or("");
-                    lines.push(format!("{name}{tag}"));
                 }
-                lines.sort_by(|a, b| natural_cmp(a, b));
+                entries.sort_by(|a, b| natural_cmp(a, b));
+                PreviewKind::Directory {
+                    truncated: total_count > entries.len(),
+                    entries,
+                    total_count,
+                }
             }
-            Err(e) => {
-                return PreviewData {
-                    path: path.to_path_buf(),
-                    lines: vec![],
-                    is_dir: true,
-                    is_binary: false,
-                    truncated: false,
-                    size,
-                    modified,
-                    mode,
-                    is_symlink,
-                    error: Some(e.to_string()),
-                };
-            }
-        }
+            Err(e) => PreviewKind::Error(e.to_string()),
+        };
         return PreviewData {
             path: path.to_path_buf(),
-            lines,
+            kind,
             is_dir: true,
-            is_binary: false,
-            truncated,
+            is_symlink,
             size,
             modified,
             mode,
-            is_symlink,
-            error: None,
         };
     }
 
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP)
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") && size <= 32 * 1024 * 1024 {
+        if let Ok(img) = image::open(path) {
+            let orig_w = img.width();
+            let orig_h = img.height();
+            let thumb = img.thumbnail(480, 480).to_rgba8();
+            let thumb_w = thumb.width() as usize;
+            let thumb_h = thumb.height() as usize;
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::Image {
+                    orig_w,
+                    orig_h,
+                    thumb_w,
+                    thumb_h,
+                    rgba: thumb.into_raw(),
+                },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+    }
+
+    // 2. ZIP-based archives & Office docs (zip, docx, xlsx, pptx, jar, apk, epub, cbz)
+    if matches!(
+        ext.as_str(),
+        "zip" | "docx" | "xlsx" | "pptx" | "jar" | "apk" | "epub" | "cbz"
+    ) {
+        if let Some((entries, total_count)) = read_zip_central_dir(path, 80) {
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::ZipArchive { entries, total_count },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+    }
+
+    // 3. PDF header & approximate page count preview
+    if ext == "pdf" {
+        if let Some((version, approx_pages)) = inspect_pdf(path) {
+            return PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::Pdf { version, approx_pages },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+        }
+    }
+
+    // 4. Text or Universal Binary Hex preview
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             return PreviewData {
                 path: path.to_path_buf(),
-                lines: vec![],
+                kind: PreviewKind::Error(e.to_string()),
                 is_dir: false,
-                is_binary: false,
-                truncated: false,
+                is_symlink,
                 size,
                 modified,
                 mode,
-                is_symlink,
-                error: Some(e.to_string()),
             };
         }
     };
@@ -453,25 +547,175 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     let truncated = (size as usize) > max_bytes;
     let is_binary = buf.iter().take(4096).any(|&b| b == 0);
 
-    let lines = if is_binary {
-        vec!["<binary file — preview skipped>".to_string()]
+    let kind = if is_binary {
+        PreviewKind::BinaryHex {
+            magic_desc: describe_magic(&buf, &ext).to_string(),
+            hex_lines: format_hex_dump(&buf[..buf.len().min(512)]),
+        }
     } else {
         let text = String::from_utf8_lossy(&buf);
-        text.lines().take(200).map(|l| l.to_string()).collect()
+        let lines: Vec<String> = text.lines().take(350).map(|l| l.to_string()).collect();
+        PreviewKind::Text { lines, truncated }
     };
 
     PreviewData {
         path: path.to_path_buf(),
-        lines,
+        kind,
         is_dir: false,
-        is_binary,
-        truncated,
+        is_symlink,
         size,
         modified,
         mode,
-        is_symlink,
-        error: None,
     }
+}
+
+fn describe_magic(buf: &[u8], ext: &str) -> &'static str {
+    if buf.starts_with(b"MZ") {
+        return "Windows Executable / DLL (PE)";
+    }
+    if buf.starts_with(b"\x7fELF") {
+        return "Linux Executable (ELF)";
+    }
+    if buf.starts_with(b"%PDF-") {
+        return "PDF Document";
+    }
+    if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "PNG Image";
+    }
+    if buf.starts_with(b"\xff\xd8\xff") {
+        return "JPEG Image";
+    }
+    if buf.starts_with(b"PK\x03\x04") {
+        return "ZIP Archive / Package";
+    }
+    if buf.starts_with(b"Rar!") {
+        return "RAR Archive";
+    }
+    if buf.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return "7-Zip Archive";
+    }
+    if buf.starts_with(b"ID3") || buf.starts_with(b"\xff\xfb") {
+        return "MP3 Audio";
+    }
+    if buf.len() > 8 && &buf[4..8] == b"ftyp" {
+        return "MP4 / MOV Media Container";
+    }
+    if buf.starts_with(b"\x1aE\xdf\xa3") {
+        return "MKV / WebM Video";
+    }
+    if buf.starts_with(b"SQLite format 3") {
+        return "SQLite Database";
+    }
+    if ext.is_empty() {
+        "Binary Data"
+    } else {
+        "Binary File"
+    }
+}
+
+fn format_hex_dump(bytes: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        let mut hex = String::with_capacity(48);
+        let mut ascii = String::with_capacity(16);
+        for (j, &b) in chunk.iter().enumerate() {
+            hex.push_str(&format!("{b:02x} "));
+            if j == 7 {
+                hex.push(' ');
+            }
+            let c = if (0x20..=0x7e).contains(&b) { b as char } else { '.' };
+            ascii.push(c);
+        }
+        lines.push(format!("{:04x}: {:<49} |{}|", i * 16, hex, ascii));
+    }
+    lines
+}
+
+fn inspect_pdf(path: &Path) -> Option<(String, usize)> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; 16];
+    let n = f.read(&mut hdr).ok()?;
+    if n < 8 || !hdr.starts_with(b"%PDF-") {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&hdr[5..n])
+        .lines()
+        .next()
+        .unwrap_or("1.x")
+        .trim()
+        .to_string();
+
+    // Fast scan up to 4 MB for page count estimate
+    let cap = 4 * 1024 * 1024usize;
+    let mut data = Vec::new();
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let _ = f.take(cap as u64).read_to_end(&mut data);
+    let needle = b"/Type /Page";
+    let needle_compact = b"/Type/Page";
+    let mut pages = 0usize;
+    for pat in [needle.as_slice(), needle_compact.as_slice()] {
+        let mut pos = 0;
+        while let Some(found) = data[pos..].windows(pat.len()).position(|w| w == pat) {
+            let end = pos + found + pat.len();
+            // Exclude `/Type /Pages`
+            if data.get(end).copied() != Some(b's') {
+                pages += 1;
+            }
+            pos = end;
+        }
+    }
+    Some((version, pages))
+}
+
+/// Zero-dependency ZIP central directory reader.
+fn read_zip_central_dir(path: &Path, max_entries: usize) -> Option<(Vec<(String, u64)>, usize)> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let tail_len = file_len.min(65_557);
+    f.seek(SeekFrom::Start(file_len - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+
+    // Find End of Central Directory (PK\x05\x06) from end
+    let eocd_pos = tail
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")?;
+    if eocd_pos + 22 > tail.len() {
+        return None;
+    }
+    let cd_size = u32::from_le_bytes(tail[eocd_pos + 12..eocd_pos + 16].try_into().ok()?) as u64;
+    let cd_offset = u32::from_le_bytes(tail[eocd_pos + 16..eocd_pos + 20].try_into().ok()?) as u64;
+    if cd_offset + cd_size > file_len {
+        return None;
+    }
+
+    f.seek(SeekFrom::Start(cd_offset)).ok()?;
+    let read_sz = cd_size.min(512 * 1024) as usize;
+    let mut cd = vec![0u8; read_sz];
+    let n = f.read(&mut cd).ok()?;
+    cd.truncate(n);
+
+    let mut pos = 0usize;
+    let mut entries = Vec::new();
+    let mut total_count = 0usize;
+    while pos + 46 <= cd.len() && &cd[pos..pos + 4] == b"PK\x01\x02" {
+        let uncomp_size = u32::from_le_bytes(cd[pos + 24..pos + 28].try_into().ok()?) as u64;
+        let name_len = u16::from_le_bytes(cd[pos + 28..pos + 30].try_into().ok()?) as usize;
+        let extra_len = u16::from_le_bytes(cd[pos + 30..pos + 32].try_into().ok()?) as usize;
+        let comment_len = u16::from_le_bytes(cd[pos + 32..pos + 34].try_into().ok()?) as usize;
+        let name_end = pos + 46 + name_len;
+        if name_end > cd.len() {
+            break;
+        }
+        total_count += 1;
+        if entries.len() < max_entries {
+            let name = String::from_utf8_lossy(&cd[pos + 46..name_end]).into_owned();
+            entries.push((name, uncomp_size));
+        }
+        pos = name_end + extra_len + comment_len;
+    }
+
+    Some((entries, total_count))
 }
 
 fn search_recursive(
@@ -524,7 +768,6 @@ fn search_recursive(
     (results, capped)
 }
 
-/// Copy a file or directory recursively.
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if src == dst {
         return Err("Source and destination are identical".to_string());
@@ -543,7 +786,6 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Move a file or directory with cross-filesystem fallback.
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     if src == dst {
         return Ok(());

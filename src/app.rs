@@ -190,6 +190,28 @@ pub struct PreviewState {
     pub loading: bool,
     pub last_gen: u64,
     pub data: Option<PreviewData>,
+    pub texture: Option<(PathBuf, eframe::egui::TextureHandle)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickIcon {
+    Home,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Videos,
+    Music,
+    OneDrive,
+    Recent,
+    Drive,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickItem {
+    pub label: String,
+    pub path: PathBuf,
+    pub icon: QuickIcon,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -236,8 +258,8 @@ pub struct App {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_focus: bool,
-    pub quick_access: Vec<(String, PathBuf)>,
-    pub drives: Vec<(String, PathBuf)>,
+    pub quick_access: Vec<QuickItem>,
+    pub drives: Vec<QuickItem>,
     pub status: Option<(String, Instant, bool)>,
     pub worker: FsWorker,
 }
@@ -268,24 +290,83 @@ pub fn file_type_label(entry: &DirEntryItem) -> String {
     }
 }
 
-pub fn quick_access_dirs() -> Vec<(String, PathBuf)> {
+pub fn quick_access_dirs() -> Vec<QuickItem> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     let Some(home) = home else {
         return Vec::new();
     };
-    let mut items = vec![("Home".to_string(), home.clone())];
-    for label in ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"] {
-        let p = home.join(label);
-        if p.is_dir() {
-            items.push((label.to_string(), p));
+
+    let onedrive = std::env::var_os("OneDrive")
+        .or_else(|| std::env::var_os("OneDriveConsumer"))
+        .or_else(|| std::env::var_os("OneDriveCommercial"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    let mut items = vec![QuickItem {
+        label: "Home".to_string(),
+        path: home.clone(),
+        icon: QuickIcon::Home,
+    }];
+
+    // OneDrive (Windows 11 backs up Desktop, Documents, Pictures here by default)
+    if let Some(od) = &onedrive {
+        items.push(QuickItem {
+            label: "OneDrive".to_string(),
+            path: od.clone(),
+            icon: QuickIcon::OneDrive,
+        });
+    }
+
+    let candidates: &[(&str, QuickIcon)] = &[
+        ("Desktop", QuickIcon::Desktop),
+        ("Downloads", QuickIcon::Downloads),
+        ("Documents", QuickIcon::Documents),
+        ("Pictures", QuickIcon::Pictures),
+        ("Videos", QuickIcon::Videos),
+        ("Music", QuickIcon::Music),
+    ];
+
+    for (label, icon) in candidates {
+        let primary = home.join(label);
+        let fallback = onedrive.as_ref().map(|od| od.join(label));
+        let chosen = if primary.is_dir() {
+            Some(primary)
+        } else if let Some(fb) = fallback {
+            if fb.is_dir() { Some(fb) } else { None }
+        } else {
+            None
+        };
+        if let Some(p) = chosen {
+            items.push(QuickItem {
+                label: (*label).to_string(),
+                path: p,
+                icon: *icon,
+            });
         }
     }
+
+    // Windows Recent files folder
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let recent = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Recent");
+        if recent.is_dir() {
+            items.push(QuickItem {
+                label: "Recent".to_string(),
+                path: recent,
+                icon: QuickIcon::Recent,
+            });
+        }
+    }
+
     items
 }
 
-pub fn available_drives() -> Vec<(String, PathBuf)> {
+pub fn available_drives() -> Vec<QuickItem> {
     #[cfg(windows)]
     {
         let mut out = Vec::new();
@@ -293,14 +374,22 @@ pub fn available_drives() -> Vec<(String, PathBuf)> {
             let root = format!("{}:\\", letter as char);
             let p = PathBuf::from(&root);
             if p.exists() {
-                out.push((format!("Local Disk ({}:)", letter as char), p));
+                out.push(QuickItem {
+                    label: format!("Local Disk ({}:)", letter as char),
+                    path: p,
+                    icon: QuickIcon::Drive,
+                });
             }
         }
         out
     }
     #[cfg(not(windows))]
     {
-        vec![("Root (/)".to_string(), PathBuf::from("/"))]
+        vec![QuickItem {
+            label: "Root (/)".to_string(),
+            path: PathBuf::from("/"),
+            icon: QuickIcon::Drive,
+        }]
     }
 }
 
@@ -516,11 +605,12 @@ impl App {
         }
         if let Some(entry) = self.active_tab().selected_entry() {
             let path = entry.path.clone();
-            let generation = self.worker.request_preview(path, 32 * 1024);
+            let generation = self.worker.request_preview(path, 64 * 1024);
             self.preview.loading = true;
             self.preview.last_gen = generation;
         } else {
             self.preview.data = None;
+            self.preview.texture = None;
             self.preview.loading = false;
         }
     }

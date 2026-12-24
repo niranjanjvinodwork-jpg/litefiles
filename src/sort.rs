@@ -15,14 +15,6 @@ impl SortKey {
             SortKey::Modified => "Modified",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            SortKey::Name => SortKey::Size,
-            SortKey::Size => SortKey::Modified,
-            SortKey::Modified => SortKey::Name,
-        }
-    }
 }
 
 /// Zero-allocation natural comparison (ASCII case-insensitive).
