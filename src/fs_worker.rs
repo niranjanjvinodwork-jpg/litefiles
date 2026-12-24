@@ -141,6 +141,7 @@ pub enum WorkerResponse {
     },
     PdfPageFailed {
         generation: u64,
+        #[allow(dead_code)]
         path: PathBuf,
         reason: String,
     },

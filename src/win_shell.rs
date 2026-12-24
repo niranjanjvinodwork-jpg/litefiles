@@ -375,60 +375,76 @@ mod imp {
 
         let script = r#"
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
-[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
-[Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
-[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+    [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+    [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+    [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
 
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-Function Await($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    if (-not $netTask.Wait(12000)) { throw 'PDF operation timed out (12s)' }
-    $netTask.Result
-}
-$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-})[0]
-Function AwaitAction($WinRtTask) {
-    $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-    if (-not $netTask.Wait(12000)) { throw 'PDF render timed out (12s)' }
-}
-
-$pdfPath = $env:LF_PDF_PATH
-$cacheDir = $env:LF_PDF_CACHE
-$key = $env:LF_PDF_KEY
-$startIdx = [int]$env:LF_PDF_PAGE
-$maxW = [uint32]$env:LF_PDF_WIDTH
-
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
-$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-$count = [int]$doc.PageCount
-if ($startIdx -ge $count) { $startIdx = [Math]::Max(0, $count - 1) }
-
-$folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($cacheDir)) ([Windows.Storage.StorageFolder])
-$endIdx = [Math]::Min($count - 1, $startIdx + 1)
-
-for ($i = $startIdx; $i -le $endIdx; $i++) {
-    $fname = "${key}_p${i}.png"
-    $full = [System.IO.Path]::Combine($cacheDir, $fname)
-    if (Test-Path -LiteralPath $full) { continue }
-    $page = $doc.GetPage([uint32]$i)
-    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-    if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
-    $target = Await ($folder.CreateFileAsync($fname, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
-    $stream = Await ($target.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
-    try {
-        AwaitAction ($page.RenderToStreamAsync($stream, $opts))
-    } finally {
-        $stream.Dispose()
-        $page.Dispose()
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    Function Await($WinRtTask, $ResultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        if (-not $netTask.Wait(15000)) { throw 'PDF operation timed out (15s)' }
+        $netTask.Result
     }
+    $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+    })[0]
+    Function AwaitAction($WinRtTask) {
+        $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
+        if (-not $netTask.Wait(15000)) { throw 'PDF render timed out (15s)' }
+    }
+
+    $pdfPath = $env:LF_PDF_PATH
+    $cacheDir = $env:LF_PDF_CACHE
+    $key = $env:LF_PDF_KEY
+    $startIdx = [int]$env:LF_PDF_PAGE
+    $maxW = [uint32]$env:LF_PDF_WIDTH
+
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+    $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+    $count = [int]$doc.PageCount
+    if ($count -le 0) { throw 'PDF has no pages' }
+    if ($startIdx -ge $count) { $startIdx = $count - 1 }
+
+    $endIdx = [Math]::Min($count - 1, $startIdx + 1)
+
+    for ($i = $startIdx; $i -le $endIdx; $i++) {
+        $full = [System.IO.Path]::Combine($cacheDir, "${key}_p${i}.png")
+        if (Test-Path -LiteralPath $full) { continue }
+        $page = $doc.GetPage([uint32]$i)
+        $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+        if ($maxW -gt 0) { $opts.DestinationWidth = $maxW }
+        $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        try {
+            AwaitAction ($page.RenderToStreamAsync($mem, $opts))
+            $mem.Seek(0)
+            $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($mem)
+            $fs = [System.IO.File]::Create($full)
+            try {
+                $netStream.CopyTo($fs)
+            } finally {
+                $fs.Dispose()
+                $netStream.Dispose()
+            }
+        } finally {
+            $mem.Dispose()
+            $page.Dispose()
+        }
+    }
+    Write-Output "PAGES=$count"
+} catch {
+    $msg = $_.Exception.Message
+    if ($_.Exception.InnerException -and $_.Exception.InnerException.Message) {
+        $msg = $_.Exception.InnerException.Message
+    }
+    [Console]::Error.WriteLine($msg)
+    exit 1
 }
-Write-Output "PAGES=$count"
 "#;
 
         let ps1_path = cache_dir.join("render.ps1");
@@ -459,7 +475,11 @@ Write-Output "PAGES=$count"
             let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let err_log = cache_dir.join("last_error.txt");
             let _ = std::fs::write(&err_log, &err_text);
-            let short = err_text.lines().next().unwrap_or("PDF rendering failed");
+            let short = err_text
+                .lines()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("PDF rendering failed");
             return Err(short.to_string());
         }
 

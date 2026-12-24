@@ -292,6 +292,7 @@ pub struct App {
     pub multi_selected: HashSet<PathBuf>,
     #[allow(dead_code)]
     pub tags: HashMap<PathBuf, u8>,
+    pub dragging: Option<PathBuf>,
     pub sys_icons: HashMap<String, Option<eframe::egui::TextureHandle>>,
     pub palette_open: bool,
     pub palette_query: String,
@@ -525,6 +526,7 @@ impl App {
             properties: None,
             multi_selected: HashSet::new(),
             tags: HashMap::new(),
+            dragging: None,
             sys_icons: HashMap::new(),
             palette_open: false,
             palette_query: String::new(),
@@ -948,6 +950,70 @@ impl App {
                 Err(e) => self.set_status(e, true),
             }
         }
+    }
+
+    pub fn drop_item_into(&mut self, src: PathBuf, dst_dir: PathBuf, copy: bool) {
+        let Some(name) = src.file_name().map(|n| n.to_os_string()) else {
+            return;
+        };
+        if !dst_dir.is_dir() {
+            return;
+        }
+        let dst = dst_dir.join(&name);
+        if src == dst || dst_dir.starts_with(&src) {
+            return;
+        }
+        let label = name.to_string_lossy().into_owned();
+        if copy {
+            match copy_recursive(&src, &dst) {
+                Ok(()) => {
+                    self.set_status(format!("Copied '{}' → {}", label, dst_dir.display()), false);
+                    self.reload_pane(0);
+                    if self.dual_pane {
+                        self.reload_pane(1);
+                    }
+                }
+                Err(e) => self.set_status(format!("Copy failed: {e}"), true),
+            }
+        } else {
+            match move_path(&src, &dst) {
+                Ok(()) => {
+                    self.undo_stack.push(UndoAction::Move { from: src, to: dst });
+                    self.set_status(format!("Moved '{}' → {}", label, dst_dir.display()), false);
+                    self.reload_pane(0);
+                    if self.dual_pane {
+                        self.reload_pane(1);
+                    }
+                }
+                Err(e) => self.set_status(format!("Move failed: {e}"), true),
+            }
+        }
+    }
+
+    pub fn import_dropped_files(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let dst_dir = self.active_tab().path.clone();
+        let mut ok_count = 0usize;
+        let mut last_err = None;
+        for src in files {
+            let Some(name) = src.file_name() else { continue };
+            let dst = dst_dir.join(name);
+            if src == dst {
+                continue;
+            }
+            match copy_recursive(&src, &dst) {
+                Ok(()) => ok_count += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(err) = last_err {
+            self.set_status(format!("Imported {ok_count} item(s); error: {err}"), true);
+        } else if ok_count > 0 {
+            self.set_status(format!("Copied {ok_count} dropped item(s) into {}", dst_dir.display()), false);
+        }
+        self.reload_active();
     }
 
     pub fn delete_confirmed(&mut self, target: &Path) {

@@ -66,6 +66,19 @@ impl eframe::App for App {
         let dirty = self.poll_worker();
         handle_shortcuts(self, ctx);
 
+        // External file drops from Windows Explorer / Desktop / anywhere
+        let dropped_external: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped_external.is_empty() {
+            self.import_dropped_files(dropped_external);
+        }
+        let hovering_external = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         // Top tab bar
         egui::TopBottomPanel::top("tab_bar")
             .exact_height(38.0)
@@ -144,10 +157,21 @@ impl eframe::App for App {
         render_input_modal(self, ctx);
         render_confirm_modal(self, ctx);
 
+        // External file drop overlay & internal drag pill
+        if hovering_external {
+            render_external_drop_overlay(self, ctx);
+        }
+        render_drag_overlay(self, ctx);
+
+        // Clear internal drag once pointer is released (after drop targets ran)
+        if self.dragging.is_some() && ctx.input(|i| i.pointer.any_released()) {
+            self.dragging = None;
+        }
+
         // Adaptive repaint: 0% idle CPU unless worker/toast is active
         if self.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if dirty {
+        } else if dirty || self.dragging.is_some() {
             ctx.request_repaint();
         } else if self.status.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
@@ -161,7 +185,9 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
 
     ctx.input(|i| {
         if i.key_pressed(Key::Escape) {
-            if app.properties.is_some() {
+            if app.dragging.is_some() {
+                app.dragging = None;
+            } else if app.properties.is_some() {
                 app.properties = None;
             } else if app.quicklook_open {
                 app.quicklook_open = false;
@@ -721,9 +747,12 @@ fn draw_quick_icon(painter: &Painter, rect: Rect, icon: QuickIcon) {
     }
 }
 
-fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool) -> bool {
+fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool, can_drop: bool) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-    let bg = if selected {
+    let drop_hover = can_drop && resp.hovered();
+    let bg = if drop_hover {
+        BG_SELECTED
+    } else if selected {
         BG_SELECTED
     } else if resp.hovered() {
         BG_HOVER
@@ -733,6 +762,14 @@ fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool) -> bool {
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     }
+    if drop_hover {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5_f32, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 14.0, rect.center().y), Vec2::new(14.0, 14.0));
     draw_quick_icon(ui.painter(), icon_rect, item.icon);
     ui.painter().text(
@@ -740,21 +777,30 @@ fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool) -> bool {
         Align2::LEFT_CENTER,
         &item.label,
         FontId::proportional(12.5),
-        if selected { Color32::WHITE } else { TEXT_PRIMARY },
+        if selected || drop_hover { Color32::WHITE } else { TEXT_PRIMARY },
     );
-    resp.clicked()
+    let dropped = drop_hover && ui.input(|i| i.pointer.any_released());
+    (resp.clicked(), dropped)
 }
 
 fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     let active_path = app.active_tab().path.clone();
+    let drag_src = app.dragging.clone();
+    let copy_key = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     let mut nav_target = None;
+    let mut drop_target: Option<PathBuf> = None;
     let mut open_network = false;
 
     ScrollArea::vertical().id_salt("sidebar_scroll").show(ui, |ui| {
         // Section 1: Home, Gallery, OneDrive (<Name> - Personal)
         for item in &app.top_items {
-            if sidebar_row(ui, item, active_path == item.path) {
+            let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
+            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            if clicked {
                 nav_target = Some(item.path.clone());
+            }
+            if dropped {
+                drop_target = Some(item.path.clone());
             }
         }
 
@@ -764,8 +810,13 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
 
         // Section 2: Quick Access / Pinned & Explorer folders
         for item in &app.quick_access {
-            if sidebar_row(ui, item, active_path == item.path) {
+            let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
+            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            if clicked {
                 nav_target = Some(item.path.clone());
+            }
+            if dropped {
+                drop_target = Some(item.path.clone());
             }
         }
 
@@ -777,8 +828,13 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("THIS PC").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
         for item in &app.drives {
-            if sidebar_row(ui, item, active_path == item.path) {
+            let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
+            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            if clicked {
                 nav_target = Some(item.path.clone());
+            }
+            if dropped {
+                drop_target = Some(item.path.clone());
             }
         }
         let net_item = QuickItem {
@@ -787,7 +843,8 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
             icon: QuickIcon::Network,
             pinned: false,
         };
-        if sidebar_row(ui, &net_item, false) {
+        let (net_clicked, _) = sidebar_row(ui, &net_item, false, false);
+        if net_clicked {
             open_network = true;
         }
 
@@ -801,7 +858,10 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
-    if let Some(p) = nav_target {
+    if let (Some(src), Some(dst)) = (drag_src, drop_target) {
+        app.drop_item_into(src, dst, copy_key);
+        app.dragging = None;
+    } else if let Some(p) = nav_target {
         app.navigate_active(p);
     } else if open_network {
         #[cfg(windows)]
@@ -819,9 +879,19 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
 
 fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
     let is_active_pane = app.active_pane == pane_idx;
+    let pane_dir = app.panes[pane_idx].tab().path.clone();
+    let dragging = app.dragging.clone();
+    let pointer_released = ui.input(|i| i.pointer.any_released());
+    let copy_key = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let can_drop_into_pane = dragging
+        .as_ref()
+        .map_or(false, |s| s.parent() != Some(pane_dir.as_path()));
     let border_color = if app.dual_pane && is_active_pane { ACCENT } else { BORDER };
 
-    Frame::new()
+    let mut dropped_into: Option<PathBuf> = None;
+    let mut drag_started_path: Option<PathBuf> = None;
+
+    let frame_resp = Frame::new()
         .fill(BG_SURFACE)
         .stroke(Stroke::new(if app.dual_pane && is_active_pane { 1.5_f32 } else { 1.0_f32 }, border_color))
         .corner_radius(CornerRadius::same(8))
@@ -829,7 +899,7 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
         .show(ui, |ui| {
             // Optional pane header when in dual-pane mode
             if app.dual_pane {
-                let path_str = app.panes[pane_idx].tab().path.to_string_lossy().into_owned();
+                let path_str = pane_dir.to_string_lossy().into_owned();
                 let resp = ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(path_str)
@@ -900,10 +970,15 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
 
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), row_h),
-                                    Sense::click(),
+                                    Sense::click_and_drag(),
                                 );
+                                let drop_hover = entry.is_dir
+                                    && resp.hovered()
+                                    && dragging.as_ref().map_or(false, |s| s != &entry.path);
                                 if ui.is_rect_visible(rect) {
-                                    let bg = if selected {
+                                    let bg = if drop_hover {
+                                        BG_SELECTED
+                                    } else if selected {
                                         BG_SELECTED
                                     } else if resp.hovered() {
                                         BG_HOVER
@@ -913,7 +988,14 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                     if bg != Color32::TRANSPARENT {
                                         ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
                                     }
-                                    if selected {
+                                    if drop_hover {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            Stroke::new(1.5_f32, ACCENT),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else if selected {
                                         ui.painter().rect_stroke(
                                             rect,
                                             CornerRadius::same(5),
@@ -931,7 +1013,7 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
 
                                     let name_color = if entry.is_hidden {
                                         TEXT_MUTED
-                                    } else if selected {
+                                    } else if selected || drop_hover {
                                         Color32::WHITE
                                     } else {
                                         TEXT_PRIMARY
@@ -977,6 +1059,13 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                     }
                                 }
 
+                                if resp.drag_started() {
+                                    clicked_idx = Some(row);
+                                    drag_started_path = Some(entry.path.clone());
+                                }
+                                if drop_hover && pointer_released {
+                                    dropped_into = Some(entry.path.clone());
+                                }
                                 if resp.clicked() {
                                     clicked_idx = Some(row);
                                 }
@@ -1057,10 +1146,15 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                         let selected = is_active_pane && idx == tab.selected;
                                         let (rect, resp) = ui.allocate_exact_size(
                                             Vec2::new(card_w, card_h),
-                                            Sense::click(),
+                                            Sense::click_and_drag(),
                                         );
+                                        let drop_hover = entry.is_dir
+                                            && resp.hovered()
+                                            && dragging.as_ref().map_or(false, |s| s != &entry.path);
                                         if ui.is_rect_visible(rect) {
-                                            let bg = if selected {
+                                            let bg = if drop_hover {
+                                                BG_SELECTED
+                                            } else if selected {
                                                 BG_SELECTED
                                             } else if resp.hovered() {
                                                 BG_HOVER
@@ -1068,6 +1162,14 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                                 BG_ELEVATED
                                             };
                                             ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                                            if drop_hover {
+                                                ui.painter().rect_stroke(
+                                                    rect,
+                                                    CornerRadius::same(8),
+                                                    Stroke::new(1.5_f32, ACCENT),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
                                             let icon_rect = Rect::from_center_size(
                                                 Pos2::new(rect.center().x, rect.top() + 30.0),
                                                 Vec2::new(32.0, 28.0),
@@ -1081,6 +1183,13 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                                 FontId::proportional(11.5),
                                                 TEXT_PRIMARY,
                                             );
+                                        }
+                                        if resp.drag_started() {
+                                            clicked_idx = Some(idx);
+                                            drag_started_path = Some(entry.path.clone());
+                                        }
+                                        if drop_hover && pointer_released {
+                                            dropped_into = Some(entry.path.clone());
                                         }
                                         if resp.clicked() {
                                             clicked_idx = Some(idx);
@@ -1140,6 +1249,30 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                 }
             }
         });
+
+    let pane_rect = frame_resp.response.rect;
+    let pane_hovered = ui.input(|i| i.pointer.hover_pos().map_or(false, |p| pane_rect.contains(p)));
+    if can_drop_into_pane && pane_hovered && dropped_into.is_none() {
+        ui.painter().rect_stroke(
+            pane_rect,
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+
+    if let Some(p) = drag_started_path {
+        app.dragging = Some(p);
+    }
+    if let Some(src) = dragging {
+        if let Some(dst) = dropped_into {
+            app.drop_item_into(src, dst, copy_key);
+            app.dragging = None;
+        } else if can_drop_into_pane && pointer_released && pane_hovered {
+            app.drop_item_into(src, pane_dir, copy_key);
+            app.dragging = None;
+        }
+    }
 }
 
 fn draw_entry_icon_cached(
@@ -2094,6 +2227,85 @@ fn render_properties_modal(app: &mut App, ctx: &egui::Context) {
     if close {
         app.properties = None;
     }
+}
+
+fn render_external_drop_overlay(app: &App, ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    let folder = app
+        .active_tab()
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| app.active_tab().path.to_string_lossy().into_owned());
+
+    egui::Area::new(egui::Id::new("external_drop_overlay"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(15, 32, 58, 175),
+            );
+            ui.painter().rect_stroke(
+                screen.shrink(10.0),
+                CornerRadius::same(12),
+                Stroke::new(2.0_f32, ACCENT),
+                StrokeKind::Inside,
+            );
+            let pill_rect = Rect::from_center_size(screen.center(), Vec2::new(360.0, 64.0));
+            ui.painter().rect_filled(pill_rect, CornerRadius::same(10), BG_SURFACE);
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(10),
+                Stroke::new(1.5_f32, ACCENT),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pill_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Drop files here to copy into {folder}"),
+                FontId::proportional(14.5),
+                Color32::WHITE,
+            );
+        });
+}
+
+fn render_drag_overlay(app: &App, ctx: &egui::Context) {
+    let Some(ref src) = app.dragging else {
+        return;
+    };
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let copy_key = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| truncate_label(s, 28))
+        .unwrap_or_else(|| "Item".to_string());
+    let label = if copy_key {
+        format!("Copy: {name}")
+    } else {
+        format!("Move: {name}")
+    };
+
+    egui::Area::new(egui::Id::new("drag_cursor_pill"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos + Vec2::new(14.0, 14.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(BG_SELECTED)
+                .stroke(Stroke::new(1.0_f32, ACCENT))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(12.0).color(Color32::WHITE).strong());
+                });
+        });
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
