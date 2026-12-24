@@ -44,6 +44,7 @@ pub enum WorkerRequest {
         show_hidden: bool,
         max_results: usize,
     },
+    LoadExplorerQuickAccess,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,13 @@ pub enum PreviewKind {
         thumb_w: usize,
         thumb_h: usize,
         rgba: Vec<u8>,
+    },
+    ShellPreview {
+        thumb_w: usize,
+        thumb_h: usize,
+        rgba: Vec<u8>,
+        label: String,
+        details: Vec<String>,
     },
     Text {
         lines: Vec<String>,
@@ -67,10 +75,12 @@ pub enum PreviewKind {
     ZipArchive {
         entries: Vec<(String, u64)>,
         total_count: usize,
+        thumb: Option<(usize, usize, Vec<u8>)>,
     },
     Pdf {
         version: String,
         approx_pages: usize,
+        thumb: Option<(usize, usize, Vec<u8>)>,
     },
     BinaryHex {
         magic_desc: String,
@@ -110,6 +120,9 @@ pub enum WorkerResponse {
         results: Vec<PathBuf>,
         elapsed_ms: u64,
         capped: bool,
+    },
+    ExplorerQuickAccessLoaded {
+        items: Vec<(String, PathBuf)>,
     },
 }
 
@@ -220,6 +233,10 @@ impl FsWorker {
                                 capped,
                             });
                         }
+                        WorkerRequest::LoadExplorerQuickAccess => {
+                            let items = crate::win_shell::read_explorer_quick_access();
+                            let _ = res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
+                        }
                     }
                 }
             })
@@ -232,6 +249,10 @@ impl FsWorker {
             preview_gen,
             search_gen,
         }
+    }
+
+    pub fn request_explorer_quick_access(&self) {
+        let _ = self.tx.send(WorkerRequest::LoadExplorerQuickAccess);
     }
 
     pub fn request_dir(
@@ -496,10 +517,15 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         ext.as_str(),
         "zip" | "docx" | "xlsx" | "pptx" | "jar" | "apk" | "epub" | "cbz"
     ) {
+        let thumb = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "epub" | "cbz") {
+            crate::win_shell::get_shell_thumbnail(path, 512)
+        } else {
+            None
+        };
         if let Some((entries, total_count)) = read_zip_central_dir(path, 80) {
             return PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::ZipArchive { entries, total_count },
+                kind: PreviewKind::ZipArchive { entries, total_count, thumb },
                 is_dir: false,
                 is_symlink,
                 size,
@@ -509,12 +535,13 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 3. PDF header & approximate page count preview
+    // 3. PDF header + real Windows Shell cover page thumbnail
     if ext == "pdf" {
         if let Some((version, approx_pages)) = inspect_pdf(path) {
+            let thumb = crate::win_shell::get_shell_thumbnail(path, 512);
             return PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::Pdf { version, approx_pages },
+                kind: PreviewKind::Pdf { version, approx_pages, thumb },
                 is_dir: false,
                 is_symlink,
                 size,
@@ -524,7 +551,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         }
     }
 
-    // 4. Text or Universal Binary Hex preview
+    // 4. Text or Native Windows Shell Thumbnail / Universal Hex preview
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -548,9 +575,20 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     let is_binary = buf.iter().take(4096).any(|&b| b == 0);
 
     let kind = if is_binary {
-        PreviewKind::BinaryHex {
-            magic_desc: describe_magic(&buf, &ext).to_string(),
-            hex_lines: format_hex_dump(&buf[..buf.len().min(512)]),
+        let magic_desc = describe_magic(&buf, &ext).to_string();
+        if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 512) {
+            PreviewKind::ShellPreview {
+                thumb_w,
+                thumb_h,
+                rgba,
+                label: magic_desc,
+                details: vec![format!("Extension: .{}", if ext.is_empty() { "none" } else { ext.as_str() })],
+            }
+        } else {
+            PreviewKind::BinaryHex {
+                magic_desc,
+                hex_lines: format_hex_dump(&buf[..buf.len().min(512)]),
+            }
         }
     } else {
         let text = String::from_utf8_lossy(&buf);

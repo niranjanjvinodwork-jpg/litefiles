@@ -6,6 +6,7 @@ mod fs_worker;
 mod gui;
 mod hotkey_win;
 mod sort;
+mod win_shell;
 
 use std::env;
 use std::path::PathBuf;

@@ -157,7 +157,9 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
 
     ctx.input(|i| {
         if i.key_pressed(Key::Escape) {
-            if app.palette_open {
+            if app.quicklook_open {
+                app.quicklook_open = false;
+            } else if app.palette_open {
                 app.palette_open = false;
             } else if app.input.is_some() {
                 app.input = None;
@@ -166,6 +168,10 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
             } else if app.search.active {
                 app.search.active = false;
             }
+            return;
+        }
+        if i.modifiers.shift && i.key_pressed(Key::Space) && !text_focused {
+            app.quicklook_open = !app.quicklook_open;
             return;
         }
         if i.modifiers.command && i.key_pressed(Key::P) {
@@ -549,6 +555,43 @@ fn draw_quick_icon(painter: &Painter, rect: Rect, icon: QuickIcon) {
                 color,
             );
         }
+        QuickIcon::Gallery => {
+            let color = Color32::from_rgb(56, 189, 248);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.5), Pos2::new(rect.right(), rect.bottom() - 1.5)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(rect.left() + 1.5, rect.bottom() - 2.0),
+                    Pos2::new(c.x - 1.0, c.y - 1.0),
+                    Pos2::new(c.x + 3.0, rect.bottom() - 2.0),
+                ],
+                Color32::from_rgb(14, 116, 144),
+                Stroke::NONE,
+            ));
+            painter.circle_filled(Pos2::new(rect.right() - 3.5, rect.top() + 4.5), 1.6, Color32::from_rgb(254, 240, 138));
+        }
+        QuickIcon::Folder => {
+            let color = FOLDER_GOLD;
+            let tab = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.left() + rect.width() * 0.45, rect.top() + rect.height() * 0.35),
+            );
+            let body = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + rect.height() * 0.2),
+                rect.max,
+            );
+            painter.rect_filled(tab, CornerRadius::same(2), color);
+            painter.rect_filled(body, CornerRadius::same(2), color);
+        }
+        QuickIcon::Network => {
+            let color = Color32::from_rgb(56, 189, 248);
+            painter.circle_stroke(c, 5.5, Stroke::new(1.4_f32, color));
+            painter.line_segment([Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)], Stroke::new(1.2_f32, color));
+            painter.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 5.5)], Stroke::new(1.2_f32, color));
+        }
         QuickIcon::OneDrive => {
             let color = Color32::from_rgb(56, 189, 248);
             painter.circle_filled(Pos2::new(c.x - 3.0, c.y + 1.0), 4.0, color);
@@ -668,26 +711,50 @@ fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool) -> bool {
 fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     let active_path = app.active_tab().path.clone();
     let mut nav_target = None;
+    let mut open_network = false;
 
-    ScrollArea::vertical().show(ui, |ui| {
-        ui.label(RichText::new("QUICK ACCESS").size(10.5).strong().color(TEXT_MUTED));
-        ui.add_space(4.0);
+    ScrollArea::vertical().id_salt("sidebar_scroll").show(ui, |ui| {
+        // Section 1: Home, Gallery, OneDrive (<Name> - Personal)
+        for item in &app.top_items {
+            if sidebar_row(ui, item, active_path == item.path) {
+                nav_target = Some(item.path.clone());
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Section 2: Quick Access / Pinned & Explorer folders
         for item in &app.quick_access {
             if sidebar_row(ui, item, active_path == item.path) {
                 nav_target = Some(item.path.clone());
             }
         }
 
-        ui.add_space(12.0);
-        ui.label(RichText::new("DRIVES").size(10.5).strong().color(TEXT_MUTED));
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Section 3: This PC, Drives & Network
+        ui.label(RichText::new("THIS PC").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
         for item in &app.drives {
             if sidebar_row(ui, item, active_path == item.path) {
                 nav_target = Some(item.path.clone());
             }
         }
+        let net_item = QuickItem {
+            label: "Network".to_string(),
+            path: PathBuf::from(r"\\"),
+            icon: QuickIcon::Network,
+            pinned: false,
+        };
+        if sidebar_row(ui, &net_item, false) {
+            open_network = true;
+        }
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
         ui.separator();
         ui.add_space(6.0);
         let mut hidden = app.active_tab().show_hidden;
@@ -699,6 +766,17 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
 
     if let Some(p) = nav_target {
         app.navigate_active(p);
+    } else if open_network {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("shell:NetworkPlacesFolder")
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            app.set_status("Network browsing is Windows-only", false);
+        }
     }
 }
 
@@ -1086,15 +1164,23 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
         .color(TEXT_MUTED),
     );
 
+    let mut open_err: Option<String> = None;
     if !data.is_dir {
         ui.add_space(4.0);
-        if ui.button("Open in default app").clicked() {
-            let p = data.path.clone();
-            if let Err(e) = open_with_system(&p) {
-                app.set_status(e, true);
-                return;
+        ui.horizontal(|ui| {
+            if ui.button("Open in default app").clicked() {
+                if let Err(e) = open_with_system(&data.path) {
+                    open_err = Some(e);
+                }
             }
-        }
+            if ui.button("Quick Look").on_hover_text("Open larger preview (Shift+Space)").clicked() {
+                app.quicklook_open = true;
+            }
+        });
+    }
+    if let Some(e) = open_err {
+        app.set_status(e, true);
+        return;
     }
 
     ui.add_space(6.0);
@@ -1112,46 +1198,39 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
                     .color(DOC_GREEN),
             );
             ui.add_space(6.0);
-            let needs_upload = app
-                .preview
-                .texture
-                .as_ref()
-                .map(|(p, _)| p != &data_path)
-                .unwrap_or(true);
-            if needs_upload {
-                let color_image = egui::ColorImage::from_rgba_unmultiplied([*thumb_w, *thumb_h], rgba);
-                let tex = ui.ctx().load_texture("preview_img", color_image, egui::TextureOptions::LINEAR);
-                app.preview.texture = Some((data_path, tex));
-            }
-            if let Some((_, tex)) = &app.preview.texture {
-                let avail_w = ui.available_width().max(80.0);
-                let scale = (avail_w / (*thumb_w as f32)).min(1.0);
-                let draw_size = Vec2::new((*thumb_w as f32) * scale, (*thumb_h as f32) * scale);
-                ui.image((tex.id(), draw_size));
-            }
+            draw_cached_preview_image(ui, &mut app.preview.texture, &data_path, *thumb_w, *thumb_h, rgba, &mut app.quicklook_open);
         }
-        PreviewKind::Pdf { version, approx_pages } => {
+        PreviewKind::ShellPreview { thumb_w, thumb_h, rgba, label, details } => {
+            ui.label(RichText::new(label).size(11.5).color(ACCENT));
+            for d in details {
+                ui.label(RichText::new(d).size(11.0).color(TEXT_MUTED));
+            }
+            ui.add_space(6.0);
+            draw_cached_preview_image(ui, &mut app.preview.texture, &data_path, *thumb_w, *thumb_h, rgba, &mut app.quicklook_open);
+        }
+        PreviewKind::Pdf { version, approx_pages, thumb } => {
+            if let Some((tw, th, rgba)) = thumb {
+                draw_cached_preview_image(ui, &mut app.preview.texture, &data_path, *tw, *th, rgba, &mut app.quicklook_open);
+                ui.add_space(6.0);
+            }
             Frame::new()
                 .fill(BG_ELEVATED)
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("PDF Document").strong().size(13.5).color(MEDIA_CORAL));
-                    ui.add_space(4.0);
-                    ui.label(format!("PDF version: {version}"));
+                    ui.label(RichText::new("PDF Document").strong().size(13.0).color(MEDIA_CORAL));
+                    ui.add_space(2.0);
+                    ui.label(format!("Version: {version}  •  Size: {}", format_size(data.size)));
                     if *approx_pages > 0 {
                         ui.label(format!("Estimated pages: ~{approx_pages}"));
                     }
-                    ui.label(format!("File size: {}", format_size(data.size)));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Click \"Open in default app\" above to view full PDF pages.")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
                 });
         }
-        PreviewKind::ZipArchive { entries, total_count } => {
+        PreviewKind::ZipArchive { entries, total_count, thumb } => {
+            if let Some((tw, th, rgba)) = thumb {
+                draw_cached_preview_image(ui, &mut app.preview.texture, &data_path, *tw, *th, rgba, &mut app.quicklook_open);
+                ui.add_space(6.0);
+            }
             ui.label(
                 RichText::new(format!("Archive / Package  •  {total_count} entries"))
                     .size(11.5)
@@ -1455,6 +1534,159 @@ fn render_confirm_modal(app: &mut App, ctx: &egui::Context) {
         app.delete_confirmed(&confirm.delete_target);
     } else if cancel {
         app.confirm = None;
+    }
+}
+
+fn draw_cached_preview_image(
+    ui: &mut egui::Ui,
+    cache: &mut Option<(PathBuf, egui::TextureHandle)>,
+    path: &PathBuf,
+    thumb_w: usize,
+    thumb_h: usize,
+    rgba: &[u8],
+    quicklook_open: &mut bool,
+) {
+    let needs_upload = cache.as_ref().map(|(p, _)| p != path).unwrap_or(true);
+    if needs_upload {
+        let color_image = egui::ColorImage::from_rgba_unmultiplied([thumb_w, thumb_h], rgba);
+        let tex = ui.ctx().load_texture("preview_img", color_image, egui::TextureOptions::LINEAR);
+        *cache = Some((path.clone(), tex));
+    }
+    if let Some((_, tex)) = cache {
+        let avail_w = ui.available_width().max(80.0);
+        let scale = (avail_w / (thumb_w as f32)).min(1.0);
+        let draw_size = Vec2::new((thumb_w as f32) * scale, (thumb_h as f32) * scale);
+        let resp = ui.add(egui::Image::new((tex.id(), draw_size)).sense(Sense::click()));
+        if resp.on_hover_text("Click to open larger Quick Look").clicked() {
+            *quicklook_open = true;
+        }
+    }
+}
+
+fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
+    if !app.quicklook_open {
+        return;
+    }
+    let Some(data) = &app.preview.data else {
+        app.quicklook_open = false;
+        return;
+    };
+    let name = data
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| data.path.to_string_lossy().into_owned());
+    let mut close = false;
+    let mut open_path: Option<PathBuf> = None;
+
+    egui::Window::new(format!("Quick Look — {name}"))
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(720.0, 560.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  •  {}",
+                        format_size(data.size),
+                        format_time(data.modified)
+                    ))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close (Esc)").clicked() {
+                        close = true;
+                    }
+                    if !data.is_dir && ui.button("Open in default app").clicked() {
+                        open_path = Some(data.path.clone());
+                    }
+                });
+            });
+            ui.separator();
+
+            ScrollArea::both().id_salt("quicklook_scroll").show(ui, |ui| {
+                let data_path = data.path.clone();
+                match &data.kind {
+                    PreviewKind::Image { thumb_w, thumb_h, rgba, .. }
+                    | PreviewKind::ShellPreview { thumb_w, thumb_h, rgba, .. } => {
+                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                        if needs_upload {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([*thumb_w, *thumb_h], rgba);
+                            let tex = ui.ctx().load_texture("preview_img", img, egui::TextureOptions::LINEAR);
+                            app.preview.texture = Some((data_path, tex));
+                        }
+                        if let Some((_, tex)) = &app.preview.texture {
+                            let avail = ui.available_size();
+                            let scale = (avail.x / *thumb_w as f32).min(avail.y / *thumb_h as f32).min(2.0).max(0.2);
+                            ui.image((tex.id(), Vec2::new(*thumb_w as f32 * scale, *thumb_h as f32 * scale)));
+                        }
+                    }
+                    PreviewKind::Pdf { thumb: Some((tw, th, rgba)), version, approx_pages } => {
+                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
+                        if needs_upload {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
+                            let tex = ui.ctx().load_texture("preview_img", img, egui::TextureOptions::LINEAR);
+                            app.preview.texture = Some((data_path, tex));
+                        }
+                        if let Some((_, tex)) = &app.preview.texture {
+                            let avail = ui.available_size();
+                            let scale = (avail.x / *tw as f32).min((avail.y - 36.0) / *th as f32).min(2.0).max(0.2);
+                            ui.image((tex.id(), Vec2::new(*tw as f32 * scale, *th as f32 * scale)));
+                        }
+                        ui.label(RichText::new(format!("PDF {version}  •  ~{approx_pages} pages")).color(TEXT_MUTED));
+                    }
+                    PreviewKind::Text { lines, .. } => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(lines.join("\n"))
+                                    .font(FontId::monospace(12.5))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                    PreviewKind::BinaryHex { magic_desc, hex_lines } => {
+                        ui.label(RichText::new(magic_desc).color(ACCENT));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hex_lines.join("\n"))
+                                    .font(FontId::monospace(11.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                    PreviewKind::ZipArchive { entries, total_count, .. } => {
+                        ui.label(RichText::new(format!("Archive — {total_count} entries")).color(FOLDER_GOLD));
+                        for (n, sz) in entries {
+                            ui.label(format!("{n}  ({})", format_size(*sz)));
+                        }
+                    }
+                    PreviewKind::Directory { entries, total_count, .. } => {
+                        ui.label(RichText::new(format!("Folder — {total_count} items")).color(FOLDER_GOLD));
+                        for n in entries {
+                            ui.label(n);
+                        }
+                    }
+                    PreviewKind::Pdf { version, approx_pages, thumb: None } => {
+                        ui.label(format!("PDF {version}  •  ~{approx_pages} pages"));
+                    }
+                    PreviewKind::Error(e) => {
+                        ui.colored_label(ERR_RED, e);
+                    }
+                }
+            });
+        });
+
+    if let Some(p) = open_path {
+        if let Err(e) = open_with_system(&p) {
+            app.set_status(e, true);
+        }
+    }
+    if close {
+        app.quicklook_open = false;
     }
 }
 

@@ -196,6 +196,7 @@ pub struct PreviewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickIcon {
     Home,
+    Gallery,
     Desktop,
     Downloads,
     Documents,
@@ -203,8 +204,10 @@ pub enum QuickIcon {
     Videos,
     Music,
     OneDrive,
+    Folder,
     Recent,
     Drive,
+    Network,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +215,7 @@ pub struct QuickItem {
     pub label: String,
     pub path: PathBuf,
     pub icon: QuickIcon,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -250,6 +254,7 @@ pub struct App {
     pub view_mode: ViewMode,
     pub show_sidebar: bool,
     pub preview: PreviewState,
+    pub quicklook_open: bool,
     pub search: SearchState,
     pub clipboard: Option<Clipboard>,
     pub undo_stack: Vec<UndoAction>,
@@ -258,6 +263,7 @@ pub struct App {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_focus: bool,
+    pub top_items: Vec<QuickItem>,
     pub quick_access: Vec<QuickItem>,
     pub drives: Vec<QuickItem>,
     pub status: Option<(String, Instant, bool)>,
@@ -290,6 +296,71 @@ pub fn file_type_label(entry: &DirEntryItem) -> String {
     }
 }
 
+pub fn icon_for_folder(label: &str) -> QuickIcon {
+    match label.to_ascii_lowercase().as_str() {
+        "home" => QuickIcon::Home,
+        "gallery" => QuickIcon::Gallery,
+        "desktop" => QuickIcon::Desktop,
+        "downloads" => QuickIcon::Downloads,
+        "documents" => QuickIcon::Documents,
+        "pictures" => QuickIcon::Pictures,
+        "videos" => QuickIcon::Videos,
+        "music" => QuickIcon::Music,
+        "recent" => QuickIcon::Recent,
+        s if s.contains("onedrive") || s.contains("personal") => QuickIcon::OneDrive,
+        _ => QuickIcon::Folder,
+    }
+}
+
+pub fn top_sidebar_items() -> Vec<QuickItem> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let onedrive = std::env::var_os("OneDrive")
+        .or_else(|| std::env::var_os("OneDriveConsumer"))
+        .or_else(|| std::env::var_os("OneDriveCommercial"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    let mut items = Vec::new();
+    if let Some(h) = &home {
+        items.push(QuickItem {
+            label: "Home".to_string(),
+            path: h.clone(),
+            icon: QuickIcon::Home,
+            pinned: false,
+        });
+        let pics = h.join("Pictures");
+        let gallery_path = if pics.is_dir() {
+            Some(pics)
+        } else {
+            onedrive.as_ref().map(|od| od.join("Pictures")).filter(|p| p.is_dir())
+        };
+        if let Some(gp) = gallery_path {
+            items.push(QuickItem {
+                label: "Gallery".to_string(),
+                path: gp,
+                icon: QuickIcon::Gallery,
+                pinned: false,
+            });
+        }
+    }
+    if let Some(od) = onedrive {
+        let label = od
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "OneDrive".to_string());
+        items.push(QuickItem {
+            label,
+            path: od,
+            icon: QuickIcon::OneDrive,
+            pinned: false,
+        });
+    }
+    items
+}
+
 pub fn quick_access_dirs() -> Vec<QuickItem> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -304,21 +375,7 @@ pub fn quick_access_dirs() -> Vec<QuickItem> {
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
 
-    let mut items = vec![QuickItem {
-        label: "Home".to_string(),
-        path: home.clone(),
-        icon: QuickIcon::Home,
-    }];
-
-    // OneDrive (Windows 11 backs up Desktop, Documents, Pictures here by default)
-    if let Some(od) = &onedrive {
-        items.push(QuickItem {
-            label: "OneDrive".to_string(),
-            path: od.clone(),
-            icon: QuickIcon::OneDrive,
-        });
-    }
-
+    let mut items = Vec::new();
     let candidates: &[(&str, QuickIcon)] = &[
         ("Desktop", QuickIcon::Desktop),
         ("Downloads", QuickIcon::Downloads),
@@ -343,22 +400,7 @@ pub fn quick_access_dirs() -> Vec<QuickItem> {
                 label: (*label).to_string(),
                 path: p,
                 icon: *icon,
-            });
-        }
-    }
-
-    // Windows Recent files folder
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let recent = PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Recent");
-        if recent.is_dir() {
-            items.push(QuickItem {
-                label: "Recent".to_string(),
-                path: recent,
-                icon: QuickIcon::Recent,
+                pinned: true,
             });
         }
     }
@@ -374,10 +416,13 @@ pub fn available_drives() -> Vec<QuickItem> {
             let root = format!("{}:\\", letter as char);
             let p = PathBuf::from(&root);
             if p.exists() {
+                let vol = crate::win_shell::get_drive_label(&root)
+                    .unwrap_or_else(|| "Local Disk".to_string());
                 out.push(QuickItem {
-                    label: format!("Local Disk ({}:)", letter as char),
+                    label: format!("{vol} ({}:)", letter as char),
                     path: p,
                     icon: QuickIcon::Drive,
+                    pinned: false,
                 });
             }
         }
@@ -389,6 +434,7 @@ pub fn available_drives() -> Vec<QuickItem> {
             label: "Root (/)".to_string(),
             path: PathBuf::from("/"),
             icon: QuickIcon::Drive,
+            pinned: false,
         }]
     }
 }
@@ -433,7 +479,11 @@ impl App {
             dual_pane: false,
             view_mode: ViewMode::Details,
             show_sidebar: true,
-            preview: PreviewState::default(),
+            preview: PreviewState {
+                enabled: true,
+                ..Default::default()
+            },
+            quicklook_open: false,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -442,6 +492,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_focus: false,
+            top_items: top_sidebar_items(),
             quick_access: quick_access_dirs(),
             drives: available_drives(),
             status: None,
@@ -449,6 +500,7 @@ impl App {
         };
         app.reload_pane(0);
         app.reload_pane(1);
+        app.worker.request_explorer_quick_access();
         app
     }
 
@@ -672,6 +724,21 @@ impl App {
                         self.search.results = results;
                         self.search.elapsed_ms = Some(elapsed_ms);
                         self.search.capped = capped;
+                    }
+                }
+                WorkerResponse::ExplorerQuickAccessLoaded { items } => {
+                    if !items.is_empty() {
+                        let mut merged = Vec::new();
+                        for (label, path) in items {
+                            let icon = icon_for_folder(&label);
+                            merged.push(QuickItem {
+                                label,
+                                path,
+                                icon,
+                                pinned: true,
+                            });
+                        }
+                        self.quick_access = merged;
                     }
                 }
             }

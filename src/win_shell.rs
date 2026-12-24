@@ -1,0 +1,320 @@
+//! Zero-dependency Windows Shell helpers:
+//! 1. Read exact Windows 11 File Explorer Quick Access / pinned folders.
+//! 2. Render real native visual thumbnails for PDFs, DOCX, PPTX, XLSX, videos, images, etc.
+//!    via `SHCreateItemFromParsingName` + `IShellItemImageFactory::GetImage`.
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // IID_IShellItemImageFactory = {bcc18b79-ba16-442f-80c4-8a59c30c463b}
+    const IID_ISHELL_ITEM_IMAGE_FACTORY: Guid = Guid {
+        data1: 0xbcc1_8b79,
+        data2: 0xba16,
+        data3: 0x442f,
+        data4: [0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b],
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    struct IShellItemImageFactoryVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+        get_image: unsafe extern "system" fn(
+            this: *mut c_void,
+            size: Size,
+            flags: i32,
+            phbm: *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellItemImageFactory {
+        lp_vtbl: *const IShellItemImageFactoryVtbl,
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const SIIGBF_RESIZETOFIT: i32 = 0x00;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHCreateItemFromParsingName(
+            psz_path: *const u16,
+            pbc: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+    }
+
+    /// Encode a Rust path as a NUL-terminated UTF-16 slice for Win32 APIs.
+    fn to_wide(s: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Fetch the exact volume label for a Windows drive root (e.g. "OS" for `C:\`).
+    pub fn get_drive_label(root: &str) -> Option<String> {
+        let wide_root = to_wide(root);
+        let mut name_buf = [0u16; 260];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                name_buf.as_mut_ptr(),
+                name_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let len = name_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let label = String::from_utf16_lossy(&name_buf[..len]).trim().to_string();
+        if label.is_empty() { None } else { Some(label) }
+    }
+
+    /// Extract a real native Windows Shell thumbnail/preview (PDF cover, DOCX/PPTX/XLSX,
+    /// video frame, image, etc.) as RGBA bytes.
+    pub fn get_shell_thumbnail(path: &Path, max_dim: i32) -> Option<(usize, usize, Vec<u8>)> {
+        let path_str = path.to_str()?;
+        let wide_path = to_wide(path_str);
+
+        unsafe {
+            let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let need_uninit = hr_co >= 0; // S_OK or S_FALSE
+
+            let mut raw_factory: *mut c_void = std::ptr::null_mut();
+            let hr = SHCreateItemFromParsingName(
+                wide_path.as_ptr(),
+                std::ptr::null_mut(),
+                &IID_ISHELL_ITEM_IMAGE_FACTORY,
+                &mut raw_factory,
+            );
+            if hr < 0 || raw_factory.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+
+            let factory = raw_factory as *mut IShellItemImageFactory;
+            let vtbl = (*factory).lp_vtbl;
+            let mut hbitmap: *mut c_void = std::ptr::null_mut();
+            let hr_img = ((*vtbl).get_image)(
+                raw_factory,
+                Size { cx: max_dim, cy: max_dim },
+                SIIGBF_RESIZETOFIT,
+                &mut hbitmap,
+            );
+
+            let mut result: Option<(usize, usize, Vec<u8>)> = None;
+            if hr_img >= 0 && !hbitmap.is_null() {
+                let hdc = GetDC(std::ptr::null_mut());
+                if !hdc.is_null() {
+                    // First call queries actual bitmap dimensions
+                    let mut bmi = BitmapInfo {
+                        bmi_header: BitmapInfoHeader {
+                            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                            bi_width: 0,
+                            bi_height: 0,
+                            bi_planes: 0,
+                            bi_bit_count: 0,
+                            bi_compression: 0,
+                            bi_size_image: 0,
+                            bi_x_pels_per_meter: 0,
+                            bi_y_pels_per_meter: 0,
+                            bi_clr_used: 0,
+                            bi_clr_important: 0,
+                        },
+                        bmi_colors: [0],
+                    };
+                    if GetDIBits(hdc, hbitmap, 0, 0, std::ptr::null_mut(), &mut bmi, DIB_RGB_COLORS) != 0 {
+                        let w = bmi.bmi_header.bi_width.unsigned_abs() as usize;
+                        let h = bmi.bmi_header.bi_height.unsigned_abs() as usize;
+                        if w > 0 && h > 0 && w <= 2048 && h <= 2048 {
+                            bmi.bmi_header.bi_height = -(h as i32); // top-down DIB
+                            bmi.bmi_header.bi_planes = 1;
+                            bmi.bmi_header.bi_bit_count = 32;
+                            bmi.bmi_header.bi_compression = BI_RGB;
+                            let mut bgra = vec![0u8; w * h * 4];
+                            let got = GetDIBits(
+                                hdc,
+                                hbitmap,
+                                0,
+                                h as u32,
+                                bgra.as_mut_ptr() as *mut c_void,
+                                &mut bmi,
+                                DIB_RGB_COLORS,
+                            );
+                            if got != 0 {
+                                // Convert BGRA -> RGBA and ensure opaque alpha if Windows returns 0 alpha
+                                let all_zero_alpha = bgra.chunks_exact(4).all(|p| p[3] == 0);
+                                for px in bgra.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                    if all_zero_alpha {
+                                        px[3] = 255;
+                                    }
+                                }
+                                result = Some((w, h, bgra));
+                            }
+                        }
+                    }
+                    ReleaseDC(std::ptr::null_mut(), hdc);
+                }
+                DeleteObject(hbitmap);
+            }
+
+            ((*vtbl).release)(raw_factory);
+            if need_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    /// Query Windows 11 File Explorer Quick Access pinned/frequent folders
+    /// using Shell.Application namespace `shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`.
+    /// Runs once on startup with CREATE_NO_WINDOW so no console flashes.
+    pub fn read_explorer_quick_access() -> Vec<(String, PathBuf)> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            $s = New-Object -ComObject Shell.Application; \
+            $ns = $s.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}'); \
+            if ($ns) { foreach ($i in $ns.Items()) { \
+                if ($i.IsFolder -and $i.Path -and (Test-Path -LiteralPath $i.Path)) { \
+                    Write-Output ($i.Name + '|' + $i.Path) \
+                } \
+            } }";
+
+        let Ok(out) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut results = Vec::new();
+        for line in text.lines() {
+            if let Some((name, path)) = line.split_once('|') {
+                let n = name.trim();
+                let p = path.trim();
+                if !n.is_empty() && !p.is_empty() {
+                    let pb = PathBuf::from(p);
+                    if pb.is_dir() && !results.iter().any(|(_, existing): &(String, PathBuf)| existing == &pb) {
+                        results.push((n.to_string(), pb));
+                    }
+                }
+            }
+        }
+        results
+    }
+}
+
+#[cfg(windows)]
+pub use imp::{get_drive_label, get_shell_thumbnail, read_explorer_quick_access};
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn get_drive_label(_root: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn get_shell_thumbnail(_path: &std::path::Path, _max_dim: i32) -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn read_explorer_quick_access() -> Vec<(String, std::path::PathBuf)> {
+    Vec::new()
+}
