@@ -2777,6 +2777,19 @@ fn render_settings_modal(app: &mut App, ctx: &egui::Context) {
                         changed |= ui.checkbox(&mut app.settings.enable_archives, "Archives (ZIP, JAR, APK, EPUB, CBZ)").changed();
                         changed |= ui.checkbox(&mut app.settings.enable_text, "Text & Code files").changed();
                         changed |= ui.checkbox(&mut app.settings.enable_hex, "Binary / Hex fallback").changed();
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut app.settings.start_with_windows,
+                                "Start automatically when Windows turns on (minimal background mode)",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                            crate::settings::sync_windows_startup(app.settings.start_with_windows);
+                        }
                     });
 
                 ui.add_space(10.0);

@@ -25,6 +25,7 @@ pub struct Settings {
     pub enable_archives: bool,
     pub enable_text: bool,
     pub enable_hex: bool,
+    pub start_with_windows: bool,
     pub plugins: Vec<CustomPlugin>,
 }
 
@@ -40,6 +41,7 @@ impl Default for Settings {
             enable_archives: true,
             enable_text: true,
             enable_hex: true,
+            start_with_windows: true,
             plugins: Vec::new(),
         }
     }
@@ -66,6 +68,27 @@ pub fn plugins_dir() -> Option<PathBuf> {
 pub fn settings_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("settings.ini"))
 }
+
+/// Enable or disable starting LiteFiles automatically when Windows logs in
+/// using HKCU\Software\Microsoft\Windows\CurrentVersion\Run (no admin needed).
+#[cfg(windows)]
+pub fn sync_windows_startup(enabled: bool) {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut cmd = crate::engines::silent_command(Path::new("reg"));
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let value = format!("\"{}\" --quicklook-daemon", exe.display());
+        cmd.args(["add", key, "/v", "LiteFiles", "/t", "REG_SZ", "/d", &value, "/f"]);
+    } else {
+        cmd.args(["delete", key, "/v", "LiteFiles", "/f"]);
+    }
+    let _ = cmd.output();
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_startup(_enabled: bool) {}
 
 fn parse_bool(s: &str, default: bool) -> bool {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -98,6 +121,9 @@ impl Settings {
                             "enable_archives" => s.enable_archives = parse_bool(v, s.enable_archives),
                             "enable_text" => s.enable_text = parse_bool(v, s.enable_text),
                             "enable_hex" => s.enable_hex = parse_bool(v, s.enable_hex),
+                            "start_with_windows" => {
+                                s.start_with_windows = parse_bool(v, s.start_with_windows)
+                            }
                             _ => {}
                         }
                     }
@@ -125,7 +151,8 @@ enable_media={}\n\
 enable_fonts={}\n\
 enable_archives={}\n\
 enable_text={}\n\
-enable_hex={}\n",
+enable_hex={}\n\
+start_with_windows={}\n",
             self.enable_images,
             self.enable_pdf,
             self.enable_office,
@@ -135,6 +162,7 @@ enable_hex={}\n",
             self.enable_archives,
             self.enable_text,
             self.enable_hex,
+            self.start_with_windows,
         );
         let _ = fs::write(path, body);
     }

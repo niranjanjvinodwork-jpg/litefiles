@@ -14,6 +14,12 @@ pub struct DetectedEngines {
 }
 
 impl DetectedEngines {
+    /// Cached once per process to avoid repeated PATH/Program Files scans on every conversion.
+    pub fn cached() -> &'static Self {
+        static CACHE: std::sync::OnceLock<DetectedEngines> = std::sync::OnceLock::new();
+        CACHE.get_or_init(Self::detect)
+    }
+
     pub fn detect() -> Self {
         Self {
             ffmpeg: find_tool(&["ffmpeg", "ffmpeg.exe"], &[

@@ -200,10 +200,35 @@ pub fn convert_batch(
         }];
     }
 
-    inputs
-        .iter()
-        .map(|p| convert_one(p, &fmt, preset, engines))
-        .collect()
+    if inputs.len() == 1 {
+        return vec![convert_one(&inputs[0], &fmt, preset, engines)];
+    }
+
+    // Bounded parallelism (max 4 workers) cuts batch conversion time sharply while keeping CPU/RAM low.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2)
+        .min(inputs.len());
+    let chunk_size = (inputs.len() + workers - 1) / workers;
+    let mut results = Vec::with_capacity(inputs.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in inputs.chunks(chunk_size) {
+            let fmt_ref = fmt.as_str();
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|p| convert_one(p, fmt_ref, preset, engines))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                results.append(&mut part);
+            }
+        }
+    });
+    results
 }
 
 pub fn convert_one(
@@ -611,7 +636,7 @@ fn render_pdf_pages_as_jpegs(input: &Path, max_pages: usize, target_w: u32) -> R
         let (iw, ih) = (rgb.width(), rgb.height());
         let mut out = Vec::new();
         let mut cursor = Cursor::new(&mut out);
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 85);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
         enc.encode_image(&rgb).map_err(|e| e.to_string())?;
         Ok((iw, ih, out))
     };
@@ -823,7 +848,7 @@ fn convert_pdf_to_docx(
         return Ok(msg);
     }
     // Always works offline on Windows 11 with zero external installs!
-    let pages = render_pdf_pages_as_jpegs(input, 50, 1280)?;
+    let pages = render_pdf_pages_as_jpegs(input, 50, 1120)?;
     let n = pages.len();
     write_docx_from_jpegs(out_path, &pages)?;
     Ok(format!("Converted {n} PDF page(s) → .DOCX"))
@@ -839,7 +864,7 @@ fn convert_pdf_to_pptx(
             return Ok(msg);
         }
     }
-    let pages = render_pdf_pages_as_jpegs(input, 60, 1280)?;
+    let pages = render_pdf_pages_as_jpegs(input, 60, 1120)?;
     let n = pages.len();
     write_pptx_from_jpegs(out_path, &pages)?;
     Ok(format!("Converted {n} PDF page(s) → .PPTX"))
@@ -961,7 +986,7 @@ fn try_office_com_convert(input: &Path, out_path: &Path, fmt: &str) -> Result<St
              try {{ $d=$w.Documents.Open('{in_s}',$false,$true); $d.SaveAs2('{out_s}',16); $d.Close($false) }} \
              finally {{ $w.Quit() }}"
         ),
-        ("doc" | "docx" | "rtf" | "odt", "pdf") => format!(
+        ("doc" | "docx" | "rtf" | "odt" | "txt" | "md" | "html", "pdf") => format!(
             "$ErrorActionPreference='Stop'; $w=New-Object -ComObject Word.Application; $w.Visible=$false; $w.DisplayAlerts=0; \
              try {{ $d=$w.Documents.Open('{in_s}',$false,$true); $d.ExportAsFixedFormat('{out_s}',17); $d.Close($false) }} \
              finally {{ $w.Quit() }}"

@@ -526,6 +526,10 @@ impl App {
         let abs = clean_canonical(&start_path);
         let worker = FsWorker::spawn();
         let settings = crate::settings::Settings::load();
+        let startup_enabled = settings.start_with_windows;
+        std::thread::spawn(move || {
+            crate::settings::sync_windows_startup(startup_enabled);
+        });
         let mut app = Self {
             panes: [PaneState::new(abs.clone()), PaneState::new(abs)],
             active_pane: 0,
@@ -923,9 +927,9 @@ impl App {
             false,
         );
         std::thread::spawn(move || {
-            let eng = crate::engines::DetectedEngines::detect();
+            let eng = crate::engines::DetectedEngines::cached();
             let preset = crate::convert::ConvertPreset::default();
-            let res = crate::convert::convert_batch(&files, &target, &preset, &eng);
+            let res = crate::convert::convert_batch(&files, &target, &preset, eng);
             let _ = tx.send(res);
             wake.request_repaint();
         });
