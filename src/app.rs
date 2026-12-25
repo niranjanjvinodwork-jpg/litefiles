@@ -838,6 +838,50 @@ impl App {
         self.preview.pdf_last_gen = generation;
     }
 
+    /// Preview any file inside LiteFiles (side Preview pane and/or Quick Look window).
+    pub fn preview_path_in_litefiles(&mut self, path: PathBuf, open_quicklook: bool) {
+        if open_quicklook {
+            self.quicklook_open = true;
+        }
+        let is_paged = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "pdf" | "pptx" | "ppt" | "xls" | "docx" | "doc"
+                )
+            })
+            .unwrap_or(false);
+        let same_pdf = self.preview.pdf_last_path.as_ref() == Some(&path);
+        if !same_pdf {
+            self.preview.pdf_page = 0;
+            self.preview.pdf_total_pages = 0;
+            self.preview.pdf_texture = None;
+            self.preview.pdf_loading = false;
+            self.preview.pdf_error = None;
+            self.preview.pdf_last_path = None;
+        }
+        if let Some(pos) = self.preview.cache.iter().position(|d| d.path == path) {
+            if let Some(cached) = self.preview.cache.remove(pos) {
+                self.preview.data = Some(cached.clone());
+                self.preview.cache.push_front(cached);
+                self.preview.loading = false;
+            }
+        } else {
+            let flags = crate::settings::PreviewFlags::from(&self.settings);
+            let generation = self.worker.request_preview(path.clone(), 64 * 1024, flags);
+            self.preview.loading = true;
+            self.preview.last_gen = generation;
+        }
+        if open_quicklook && is_paged && !same_pdf {
+            let pdf_gen = self.worker.request_pdf_page(path.clone(), 0, 1100);
+            self.preview.pdf_last_gen = pdf_gen;
+            self.preview.pdf_last_path = Some(path);
+            self.preview.pdf_loading = true;
+        }
+    }
+
     pub fn request_preview_if_enabled(&mut self) {
         if !self.preview.enabled && !self.quicklook_open {
             return;

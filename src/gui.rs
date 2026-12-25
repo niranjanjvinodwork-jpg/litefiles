@@ -1011,7 +1011,8 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
 
 fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
     let mut open_folder: Option<PathBuf> = None;
-    let mut open_file: Option<PathBuf> = None;
+    let mut preview_file: Option<PathBuf> = None;
+    let mut quicklook_file: Option<PathBuf> = None;
     let mut reveal_file: Option<PathBuf> = None;
     let mut refresh_sync = false;
 
@@ -1026,16 +1027,28 @@ fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(10.0);
 
-        // Synced Quick Access Folders Grid
+        // Synced Quick Access Folders Grid with crisp folder icons
         ui.label(RichText::new("QUICK ACCESS FOLDERS").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for item in &app.quick_access {
-                let btn = egui::Button::new(RichText::new(&item.label).size(12.5).color(TEXT_PRIMARY))
-                    .fill(BG_ELEVATED)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(118.0, 34.0));
-                if ui.add(btn).clicked() {
+                let size = Vec2::new(136.0, 36.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                let bg = if resp.hovered() { BG_HOVER } else { BG_ELEVATED };
+                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(rect.left() + 18.0, rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                draw_quick_icon(ui.painter(), icon_rect, item.icon);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 34.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate_label(&item.label, 14),
+                    FontId::proportional(12.5),
+                    TEXT_PRIMARY,
+                );
+                if resp.clicked() {
                     open_folder = Some(item.path.clone());
                 }
             }
@@ -1065,6 +1078,7 @@ fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
             );
         } else {
             let now = std::time::SystemTime::now();
+            let row_w = ui.available_width().max(320.0);
             for entry in &app.recent_items {
                 let ext = entry
                     .path
@@ -1079,56 +1093,75 @@ fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
                     .map(|d| d.as_secs() < 86_400)
                     .unwrap_or(false);
 
-                let resp = Frame::new()
-                    .fill(BG_ELEVATED)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&entry.name).size(12.5).color(TEXT_PRIMARY));
-                            if is_new {
-                                ui.label(
-                                    RichText::new("NEW")
-                                        .size(9.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(72, 210, 132)),
-                                );
-                            }
-                            if is_installer {
-                                ui.label(
-                                    RichText::new("INSTALLER")
-                                        .size(9.5)
-                                        .strong()
-                                        .color(ACCENT),
-                                );
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Folder").clicked() {
-                                    reveal_file = Some(entry.path.clone());
-                                }
-                                if ui.small_button("Open").clicked() {
-                                    open_file = Some(entry.path.clone());
-                                }
-                                ui.label(
-                                    RichText::new(format_size(entry.size))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                );
-                                if let Some(t) = ts {
-                                    ui.label(
-                                        RichText::new(format_time(Some(t)))
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
-                            });
-                        });
-                    })
-                    .response;
+                let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
+                let row_bg = if resp.hovered() { BG_HOVER } else { BG_ELEVATED };
+                ui.painter().rect_filled(row_rect, CornerRadius::same(6), row_bg);
+
+                // Left file icon (real cached Windows shell icon!)
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                draw_entry_icon_cached(ui, &mut app.sys_icons, icon_rect, entry);
+
+                // Right-side fixed metadata + action buttons
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(Rect::from_min_max(
+                        Pos2::new(row_rect.left() + 34.0, row_rect.top()),
+                        Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
+                    )),
+                );
+                let max_name_chars = ((row_w - 360.0) / 7.0).clamp(16.0, 52.0) as usize;
+                child.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(truncate_label(&entry.name, max_name_chars))
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    if is_new {
+                        ui.label(
+                            RichText::new("NEW")
+                                .size(9.5)
+                                .strong()
+                                .color(Color32::from_rgb(72, 210, 132)),
+                        );
+                    }
+                    if is_installer {
+                        ui.label(
+                            RichText::new("INSTALLER")
+                                .size(9.5)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Folder").clicked() {
+                            reveal_file = Some(entry.path.clone());
+                        }
+                        if ui.small_button("Open").clicked() {
+                            quicklook_file = Some(entry.path.clone());
+                        }
+                        ui.label(
+                            RichText::new(format_size(entry.size))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        if let Some(t) = ts {
+                            ui.label(
+                                RichText::new(format_time(Some(t)))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                });
+
                 if resp.double_clicked() {
-                    open_file = Some(entry.path.clone());
+                    quicklook_file = Some(entry.path.clone());
+                } else if resp.clicked() {
+                    preview_file = Some(entry.path.clone());
                 }
-                ui.add_space(4.0);
+                ui.add_space(3.0);
             }
         }
     });
@@ -1140,10 +1173,10 @@ fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
     } else if let Some(dir) = open_folder {
         app.home_view_open = false;
         app.navigate_active(dir);
-    } else if let Some(f) = open_file {
-        if let Err(e) = crate::app::open_with_system(&f) {
-            app.set_status(e, true);
-        }
+    } else if let Some(f) = quicklook_file {
+        app.preview_path_in_litefiles(f, true);
+    } else if let Some(f) = preview_file {
+        app.preview_path_in_litefiles(f, false);
     } else if let Some(f) = reveal_file {
         if let Some(parent) = f.parent() {
             app.home_view_open = false;
