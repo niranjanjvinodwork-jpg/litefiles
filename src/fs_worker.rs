@@ -36,6 +36,7 @@ pub enum WorkerRequest {
         generation: u64,
         path: PathBuf,
         max_bytes: usize,
+        flags: crate::settings::PreviewFlags,
     },
     SearchRecursive {
         generation: u64,
@@ -307,12 +308,13 @@ impl FsWorker {
                         generation,
                         path,
                         max_bytes,
+                        flags,
                     } = req
                     {
                         if pg.load(AtomicOrdering::Relaxed) != generation {
                             continue;
                         }
-                        let data = read_preview(&path, max_bytes);
+                        let data = read_preview(&path, max_bytes, &flags);
                         if pg.load(AtomicOrdering::Relaxed) != generation {
                             continue;
                         }
@@ -425,12 +427,18 @@ impl FsWorker {
         generation
     }
 
-    pub fn request_preview(&self, path: PathBuf, max_bytes: usize) -> u64 {
+    pub fn request_preview(
+        &self,
+        path: PathBuf,
+        max_bytes: usize,
+        flags: crate::settings::PreviewFlags,
+    ) -> u64 {
         let generation = self.preview_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let _ = self.tx_preview.send(WorkerRequest::LoadPreview {
             generation,
             path,
             max_bytes,
+            flags,
         });
         generation
     }
@@ -557,7 +565,7 @@ pub fn sort_entries(entries: &mut [DirEntryItem], sort_key: SortKey, sort_desc: 
     });
 }
 
-fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
+fn read_preview(path: &Path, max_bytes: usize, flags: &crate::settings::PreviewFlags) -> PreviewData {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -633,32 +641,118 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    // 0. Custom user preview handler plugins (.ini in %APPDATA%\litefiles\plugins)
+    if let Some(plugin) = flags.find_plugin_for_ext(&ext) {
+        if let Some(data) = run_custom_plugin(path, plugin, is_symlink, size, modified, mode) {
+            return data;
+        }
+    }
+
+    // 0b. Font preview (TTF, OTF, WOFF, WOFF2)
+    if flags.fonts && matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2") {
+        let info = inspect_font(path, &ext);
+        let thumb = crate::win_shell::get_shell_thumbnail(path, 384);
+        return PreviewData {
+            path: path.to_path_buf(),
+            kind: PreviewKind::Document {
+                label: format!("Font File (.{ext})"),
+                lines: info,
+                thumb,
+            },
+            is_dir: false,
+            is_symlink,
+            size,
+            modified,
+            mode,
+        };
+    }
+
+    // 0c. Video & Audio preview (Shell frame / album-art thumbnail + media summary)
+    if flags.media
+        && matches!(
+            ext.as_str(),
+            "mp4"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "wmv"
+                | "webm"
+                | "m4v"
+                | "flv"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "m4a"
+                | "aac"
+                | "ogg"
+                | "opus"
+                | "wma"
+        )
+    {
+        let thumb = crate::win_shell::get_shell_thumbnail(path, 420);
+        let is_video = matches!(
+            ext.as_str(),
+            "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv"
+        );
+        let label = if is_video { "Video File" } else { "Audio File" };
+        let kind = if let Some((thumb_w, thumb_h, rgba)) = thumb {
+            PreviewKind::ShellPreview {
+                thumb_w,
+                thumb_h,
+                rgba,
+                label: format!("{label} (.{ext})"),
+                details: vec![
+                    "Press Enter to play in default media player.".to_string(),
+                ],
+            }
+        } else {
+            PreviewKind::Document {
+                label: format!("{label} (.{ext})"),
+                lines: vec![
+                    format!("Format: {}", ext.to_ascii_uppercase()),
+                    "Press Enter to play in your default media player.".to_string(),
+                ],
+                thumb: None,
+            }
+        };
+        return PreviewData {
+            path: path.to_path_buf(),
+            kind,
+            is_dir: false,
+            is_symlink,
+            size,
+            modified,
+            mode,
+        };
+    }
+
     // 1. Image thumbnail preview (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, AVIF, HEIC, SVG, PSD, RAW...)
     // Prefer Windows Explorer's pre-cached thumbnail (1-5 ms) over full-res decode (250-600 ms).
-    if matches!(
-        ext.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "jfif"
-            | "gif"
-            | "webp"
-            | "bmp"
-            | "ico"
-            | "tif"
-            | "tiff"
-            | "avif"
-            | "heic"
-            | "heif"
-            | "svg"
-            | "psd"
-            | "tga"
-            | "raw"
-            | "cr2"
-            | "nef"
-            | "arw"
-            | "dng"
-    ) {
+    if flags.images
+        && matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "jfif"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "svg"
+                | "psd"
+                | "tga"
+                | "raw"
+                | "cr2"
+                | "nef"
+                | "arw"
+                | "dng"
+        ) {
         let dims = image::image_dimensions(path).ok();
         if let Some((thumb_w, thumb_h, rgba)) = crate::win_shell::get_shell_thumbnail(path, 420) {
             let (orig_w, orig_h) = dims.unwrap_or((thumb_w as u32, thumb_h as u32));
@@ -709,7 +803,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     }
 
     // 2. CSV / TSV Spreadsheets (instant pure-Rust table preview)
-    if matches!(ext.as_str(), "csv" | "tsv") {
+    if flags.spreadsheets && matches!(ext.as_str(), "csv" | "tsv") {
         if let Some((headers, rows, truncated)) = parse_delimited_table(path, if ext == "tsv" { '\t' } else { ',' }, 60, 16) {
             return PreviewData {
                 path: path.to_path_buf(),
@@ -735,10 +829,11 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     }
 
     // 3. Microsoft Office & OpenDocument (Word, Excel, PowerPoint, ODT, ODS, ODP)
-    if matches!(
-        ext.as_str(),
-        "docx" | "doc" | "xlsx" | "xls" | "xlsm" | "pptx" | "ppt" | "odt" | "ods" | "odp"
-    ) {
+    if flags.office
+        && matches!(
+            ext.as_str(),
+            "docx" | "doc" | "xlsx" | "xls" | "xlsm" | "pptx" | "ppt" | "odt" | "ods" | "odp"
+        ) {
         let shell_thumb = crate::win_shell::get_shell_thumbnail(path, 384);
         if let Some(office) = crate::win_shell::extract_office_preview(path) {
             let kind = match office {
@@ -822,7 +917,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     }
 
     // 4. ZIP-based archives (zip, jar, apk, epub, cbz)
-    if matches!(ext.as_str(), "zip" | "jar" | "apk" | "epub" | "cbz") {
+    if flags.archives && matches!(ext.as_str(), "zip" | "jar" | "apk" | "epub" | "cbz") {
         let thumb = if matches!(ext.as_str(), "epub" | "cbz") {
             crate::win_shell::get_shell_thumbnail(path, 384)
         } else {
@@ -842,7 +937,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
     }
 
     // 5. PDF header (instant cached page 1 if previously rendered; live pages load on litefiles-pdf)
-    if ext == "pdf" {
+    if flags.pdf && ext == "pdf" {
         if let Some((version, approx_pages)) = inspect_pdf(path) {
             let thumb = crate::win_shell::get_cached_pdf_page0(path);
             return PreviewData {
@@ -890,16 +985,28 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                 label: magic_desc,
                 details: vec![format!("Extension: .{}", if ext.is_empty() { "none" } else { ext.as_str() })],
             }
-        } else {
+        } else if flags.hex {
             PreviewKind::BinaryHex {
                 magic_desc,
                 hex_lines: format_hex_dump(&buf[..buf.len().min(512)]),
             }
+        } else {
+            PreviewKind::Document {
+                label: magic_desc,
+                lines: vec!["Binary hex preview is disabled in Settings.".to_string()],
+                thumb: None,
+            }
         }
-    } else {
+    } else if flags.text {
         let text = String::from_utf8_lossy(&buf);
         let lines: Vec<String> = text.lines().take(350).map(|l| l.to_string()).collect();
         PreviewKind::Text { lines, truncated }
+    } else {
+        PreviewKind::Document {
+            label: "Text Preview".to_string(),
+            lines: vec!["Text/code preview is disabled in Settings.".to_string()],
+            thumb: None,
+        }
     };
 
     PreviewData {
@@ -973,6 +1080,192 @@ fn format_hex_dump(bytes: &[u8]) -> Vec<String> {
         lines.push(format!("{:04x}: {:<49} |{}|", i * 16, hex, ascii));
     }
     lines
+}
+
+fn inspect_font(path: &Path, ext: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let format_name = match ext {
+        "ttf" => "TrueType Font (TTF)",
+        "otf" => "OpenType Font (OTF)",
+        "woff" => "Web Open Font Format (WOFF)",
+        "woff2" => "Web Open Font Format 2 (WOFF2)",
+        _ => "Font File",
+    };
+    lines.push(format!("Format: {format_name}"));
+    if let Ok(mut f) = File::open(path) {
+        let mut buf = vec![0u8; 64 * 1024];
+        if let Ok(n) = f.read(&mut buf) {
+            buf.truncate(n);
+            if let Some((family, style)) = parse_sfnt_names(&buf) {
+                lines.push(format!("Family: {family}"));
+                if !style.is_empty() {
+                    lines.push(format!("Style:  {style}"));
+                }
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.push("Sample:".to_string());
+    lines.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string());
+    lines.push("abcdefghijklmnopqrstuvwxyz".to_string());
+    lines.push("0123456789  !@#$%&*()-+=?".to_string());
+    lines.push("The quick brown fox jumps over the lazy dog.".to_string());
+    lines.push(String::new());
+    lines.push("Press Enter to install or preview in Windows Font Viewer.".to_string());
+    lines
+}
+
+fn parse_sfnt_names(buf: &[u8]) -> Option<(String, String)> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let sig = &buf[0..4];
+    if sig != b"\x00\x01\x00\x00" && sig != b"OTTO" && sig != b"true" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let mut name_offset = None;
+    let mut name_len = 0usize;
+    for i in 0..num_tables {
+        let off = 12 + i * 16;
+        if off + 16 > buf.len() {
+            break;
+        }
+        if &buf[off..off + 4] == b"name" {
+            name_offset = Some(u32::from_be_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize);
+            name_len = u32::from_be_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]) as usize;
+            break;
+        }
+    }
+    let start = name_offset?;
+    if start + 6 > buf.len() {
+        return None;
+    }
+    let count = u16::from_be_bytes([buf[start + 2], buf[start + 3]]) as usize;
+    let str_off = start + u16::from_be_bytes([buf[start + 4], buf[start + 5]]) as usize;
+    let table_end = (start + name_len).min(buf.len());
+    let mut family = String::new();
+    let mut style = String::new();
+
+    for i in 0..count {
+        let rec = start + 6 + i * 12;
+        if rec + 12 > table_end {
+            break;
+        }
+        let platform_id = u16::from_be_bytes([buf[rec], buf[rec + 1]]);
+        let name_id = u16::from_be_bytes([buf[rec + 6], buf[rec + 7]]);
+        let len = u16::from_be_bytes([buf[rec + 8], buf[rec + 9]]) as usize;
+        let off = u16::from_be_bytes([buf[rec + 10], buf[rec + 11]]) as usize;
+        let s = str_off + off;
+        if s + len > buf.len() || (name_id != 1 && name_id != 2) {
+            continue;
+        }
+        let decoded = if platform_id == 3 {
+            let units: Vec<u16> = buf[s..s + len]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else if platform_id == 1 {
+            String::from_utf8_lossy(&buf[s..s + len]).into_owned()
+        } else {
+            continue;
+        };
+        let clean = decoded.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if name_id == 1 && family.is_empty() {
+            family = clean;
+        } else if name_id == 2 && style.is_empty() {
+            style = clean;
+        }
+        if !family.is_empty() && !style.is_empty() {
+            break;
+        }
+    }
+    if family.is_empty() { None } else { Some((family, style)) }
+}
+
+fn run_custom_plugin(
+    path: &Path,
+    plugin: &crate::settings::CustomPlugin,
+    is_symlink: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+    mode: u32,
+) -> Option<PreviewData> {
+    let out_file = std::env::temp_dir().join(format!(
+        "litefiles_plugin_{}.png",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let cmd_str = plugin
+        .command
+        .replace("{path}", &path.to_string_lossy())
+        .replace("{out}", &out_file.to_string_lossy());
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", &cmd_str])
+            .creation_flags(0x0800_0000 | 0x0000_4000)
+            .output()
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("sh")
+        .args(["-c", &cmd_str])
+        .output()
+        .ok()?;
+
+    if out_file.is_file() {
+        if let Ok(img) = image::open(&out_file) {
+            let thumb = img
+                .resize(640, 640, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            let _ = fs::remove_file(&out_file);
+            return Some(PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::ShellPreview {
+                    thumb_w: thumb.width() as usize,
+                    thumb_h: thumb.height() as usize,
+                    rgba: thumb.into_raw(),
+                    label: format!("Plugin: {}", plugin.name),
+                    details: Vec::new(),
+                },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            });
+        }
+        let _ = fs::remove_file(&out_file);
+    }
+
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<String> = text.lines().take(350).map(|l| l.to_string()).collect();
+        if !lines.is_empty() {
+            return Some(PreviewData {
+                path: path.to_path_buf(),
+                kind: PreviewKind::Document {
+                    label: format!("Plugin: {}", plugin.name),
+                    lines,
+                    thumb: None,
+                },
+                is_dir: false,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            });
+        }
+    }
+    None
 }
 
 fn parse_delimited_table(

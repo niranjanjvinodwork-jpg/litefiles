@@ -274,6 +274,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "undo", label: "Undo last action", shortcut: "Ctrl+Z" },
     PaletteCommand { id: "delete", label: "Delete selected item(s)", shortcut: "Delete" },
     PaletteCommand { id: "refresh", label: "Refresh current folder", shortcut: "Ctrl+R" },
+    PaletteCommand { id: "settings", label: "Settings & Plugins", shortcut: "Ctrl+," },
 ];
 
 pub struct App {
@@ -284,6 +285,9 @@ pub struct App {
     pub show_sidebar: bool,
     pub preview: PreviewState,
     pub quicklook_open: bool,
+    pub standalone_quicklook: bool,
+    pub settings: crate::settings::Settings,
+    pub settings_open: bool,
     pub search: SearchState,
     pub clipboard: Option<Clipboard>,
     pub undo_stack: Vec<UndoAction>,
@@ -508,6 +512,7 @@ impl App {
     pub fn new(start_path: PathBuf) -> Self {
         let abs = clean_canonical(&start_path);
         let worker = FsWorker::spawn();
+        let settings = crate::settings::Settings::load();
         let mut app = Self {
             panes: [PaneState::new(abs.clone()), PaneState::new(abs)],
             active_pane: 0,
@@ -519,6 +524,9 @@ impl App {
                 ..Default::default()
             },
             quicklook_open: false,
+            standalone_quicklook: false,
+            settings,
+            settings_open: false,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -540,6 +548,70 @@ impl App {
         };
         app.reload_pane(0);
         app.worker.request_explorer_quick_access();
+        app
+    }
+
+    pub fn new_quicklook(target: PathBuf) -> Self {
+        let abs = clean_canonical(&target);
+        let parent = abs
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| abs.clone());
+        let worker = FsWorker::spawn();
+        let settings = crate::settings::Settings::load();
+        let flags = crate::settings::PreviewFlags::from(&settings);
+        let mut app = Self {
+            panes: [PaneState::new(parent.clone()), PaneState::new(parent)],
+            active_pane: 0,
+            dual_pane: false,
+            view_mode: ViewMode::Details,
+            show_sidebar: false,
+            preview: PreviewState {
+                enabled: true,
+                loading: true,
+                ..Default::default()
+            },
+            quicklook_open: true,
+            standalone_quicklook: true,
+            settings,
+            settings_open: false,
+            search: SearchState::default(),
+            clipboard: None,
+            undo_stack: Vec::new(),
+            input: None,
+            confirm: None,
+            properties: None,
+            multi_selected: HashSet::new(),
+            tags: HashMap::new(),
+            dragging: None,
+            sys_icons: HashMap::new(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_focus: false,
+            top_items: Vec::new(),
+            quick_access: Vec::new(),
+            drives: Vec::new(),
+            status: None,
+            worker,
+        };
+        let generation = app.worker.request_preview(abs.clone(), 64 * 1024, flags);
+        app.preview.last_gen = generation;
+        let is_paged = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "pdf" | "pptx" | "ppt" | "xls" | "docx" | "doc"
+                )
+            })
+            .unwrap_or(false);
+        if is_paged && app.settings.enable_pdf {
+            app.preview.pdf_page = 0;
+            app.preview.pdf_loading = true;
+            app.preview.pdf_last_path = Some(abs.clone());
+            app.preview.pdf_last_gen = app.worker.request_pdf_page(abs, 0, 760);
+        }
         app
     }
 
@@ -751,7 +823,8 @@ impl App {
                         self.preview.loading = false;
                     }
                 } else {
-                    let generation = self.worker.request_preview(path.clone(), 64 * 1024);
+                    let flags = crate::settings::PreviewFlags::from(&self.settings);
+                    let generation = self.worker.request_preview(path.clone(), 64 * 1024, flags);
                     self.preview.loading = true;
                     self.preview.last_gen = generation;
                 }
@@ -766,6 +839,7 @@ impl App {
             // Only spawn daemon PDF/Office renderer when Quick Look is actually open (never on passive folder browsing).
             if self.quicklook_open
                 && is_paged
+                && self.settings.enable_pdf
                 && !self.preview.pdf_loading
                 && (!same_pdf || (!has_rendered_pdf && self.preview.pdf_error.is_none()))
             {
@@ -1259,6 +1333,9 @@ impl App {
             "refresh" => {
                 self.reload_active();
                 self.set_status("Refreshed", false);
+            }
+            "settings" => {
+                self.settings_open = true;
             }
             _ => {}
         }

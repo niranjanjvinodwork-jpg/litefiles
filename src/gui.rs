@@ -65,6 +65,27 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.worker.set_wake_ctx(ctx);
         let dirty = self.poll_worker();
+
+        if self.standalone_quicklook {
+            if ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Space)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma)) {
+                self.settings_open = !self.settings_open;
+            }
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(10)))
+                .show(ctx, |ui| {
+                    render_preview(self, ui);
+                });
+            render_settings_modal(self, ctx);
+            if dirty {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         handle_shortcuts(self, ctx);
 
         // External file drops from Windows Explorer / Desktop / anywhere
@@ -152,6 +173,7 @@ impl eframe::App for App {
 
         // Modals / Overlays
         render_quicklook_modal(self, ctx);
+        render_settings_modal(self, ctx);
         render_properties_modal(self, ctx);
         render_palette_modal(self, ctx);
         render_search_modal(self, ctx);
@@ -204,13 +226,19 @@ impl eframe::App for App {
 }
 
 fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
-    let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active;
+    let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active || app.settings_open;
     let text_focused = ctx.wants_keyboard_input();
 
     ctx.input(|i| {
+        if i.modifiers.command && i.key_pressed(Key::Comma) {
+            app.settings_open = !app.settings_open;
+            return;
+        }
         if i.key_pressed(Key::Escape) {
             if app.dragging.is_some() {
                 app.dragging = None;
+            } else if app.settings_open {
+                app.settings_open = false;
             } else if app.properties.is_some() {
                 app.properties = None;
             } else if app.quicklook_open {
@@ -623,6 +651,10 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
                     app.active_tab_mut().resort();
                 }
             });
+
+        if ui.button("Settings").on_hover_text("Settings & Plugins (Ctrl+,)").clicked() {
+            app.settings_open = !app.settings_open;
+        }
     });
 }
 
@@ -2604,6 +2636,171 @@ fn render_excel_grid(
                 );
             }
         });
+}
+
+fn render_settings_modal(app: &mut App, ctx: &egui::Context) {
+    if !app.settings_open {
+        return;
+    }
+    let mut close = false;
+    let mut changed = false;
+    let mut status_msg: Option<(String, bool)> = None;
+    let ql_installed = crate::quicklook_win::is_quicklook_startup_installed();
+
+    egui::Window::new("Settings & Plugins")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(460.0, 480.0))
+        .show(ctx, |ui| {
+            ScrollArea::vertical().max_height(410.0).show(ui, |ui| {
+                // Section 1: System Integration
+                ui.label(RichText::new("SYSTEM INTEGRATION").size(10.5).strong().color(ACCENT));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("File Explorer Spacebar Quick Look").strong().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(if ql_installed {
+                                        "Installed (auto-starts on login, ~0% idle CPU)"
+                                    } else {
+                                        "Press Space on any selected file in Explorer to preview"
+                                    })
+                                    .size(11.0)
+                                    .color(if ql_installed { DOC_GREEN } else { TEXT_MUTED }),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ql_installed {
+                                    if ui.button("Remove").clicked() {
+                                        match crate::quicklook_win::uninstall_startup_quicklook() {
+                                            Ok(_) => status_msg = Some(("Removed Explorer Quick Look startup entry.".to_string(), false)),
+                                            Err(e) => status_msg = Some((format!("Failed: {e}"), true)),
+                                        }
+                                    }
+                                } else if ui.button("Enable").clicked() {
+                                    match crate::quicklook_win::install_startup_quicklook() {
+                                        Ok(_) => status_msg = Some(("Enabled Explorer Spacebar Quick Look!".to_string(), false)),
+                                        Err(e) => status_msg = Some((format!("Failed: {e}"), true)),
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("SUPPORTED PREVIEW FORMATS").size(10.5).strong().color(ACCENT));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        changed |= ui.checkbox(&mut app.settings.enable_images, "Images (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, HEIC, SVG, RAW)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_pdf, "PDF & Paged Slides (multi-page PDF, PPTX, PPT, DOC/DOCX)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_office, "Office Documents (Excel grid, Word, PowerPoint)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_spreadsheets, "Spreadsheets (CSV, TSV grid)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_media, "Video & Audio thumbnails (MP4, MKV, MOV, MP3, FLAC, WAV…)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_fonts, "Fonts (TTF, OTF, WOFF, WOFF2 info & sample)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_archives, "Archives (ZIP, JAR, APK, EPUB, CBZ)").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_text, "Text & Code files").changed();
+                        changed |= ui.checkbox(&mut app.settings.enable_hex, "Binary / Hex fallback").changed();
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("CUSTOM PLUGINS (.INI HANDLERS)").size(10.5).strong().color(ACCENT));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        if app.settings.plugins.is_empty() {
+                            ui.label(
+                                RichText::new("No custom plugins installed yet. Drop .ini handlers in the plugins folder to extend preview formats.")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            let mut to_save = Vec::new();
+                            for plugin in &mut app.settings.plugins {
+                                let ext_list = plugin.extensions.join(", ");
+                                if ui.checkbox(&mut plugin.enabled, format!("{} ({})", plugin.name, ext_list)).changed() {
+                                    to_save.push(plugin.clone());
+                                    changed = true;
+                                }
+                            }
+                            for p in to_save {
+                                app.settings.save_plugin_enabled(&p);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Plugins folder").clicked() {
+                                if let Some(dir) = crate::settings::plugins_dir() {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let _ = open_with_system(&dir);
+                                }
+                            }
+                            if ui.button("Reload plugins").clicked() {
+                                app.settings.reload_plugins();
+                                app.preview.cache.clear();
+                                status_msg = Some(("Reloaded plugins.".to_string(), false));
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("ABOUT & UPDATES").size(10.5).strong().color(ACCENT));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("litefiles v0.3.0  •  Windows 11").size(11.5).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Check for updates").clicked() {
+                                    let _ = open_with_system(std::path::Path::new(
+                                        "https://github.com/niranjanjvinodwork-jpg/litefiles/actions",
+                                    ));
+                                }
+                            });
+                        });
+                    });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if let Some(p) = crate::settings::settings_path() {
+                    ui.label(RichText::new(p.display().to_string()).size(10.0).color(TEXT_MUTED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Done (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+    if changed {
+        app.settings.save();
+        app.preview.cache.clear();
+        app.request_preview_if_enabled();
+    }
+    if let Some((msg, err)) = status_msg {
+        app.set_status(msg, err);
+    }
+    if close {
+        app.settings_open = false;
+    }
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
