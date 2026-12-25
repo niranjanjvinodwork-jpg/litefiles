@@ -978,7 +978,7 @@ fn try_office_com_convert(input: &Path, out_path: &Path, fmt: &str) -> Result<St
         ),
         _ => return Err("No matching Office COM conversion".to_string()),
     };
-    let status = silent_command("powershell")
+    let status = silent_command(Path::new("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
         .map_err(|e| format!("Office COM launch failed: {e}"))?;
