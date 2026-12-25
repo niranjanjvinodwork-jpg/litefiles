@@ -96,7 +96,7 @@ pub fn targets_for_files(files: &[PathBuf]) -> Vec<&'static str> {
     let cat = categorize_ext(&ext_of(&files[0]));
     match cat {
         FileCategory::Image => vec!["png", "jpg", "webp", "pdf", "bmp", "ico", "tiff", "gif", "zip"],
-        FileCategory::Pdf => vec!["png", "jpg", "txt", "docx", "zip"],
+        FileCategory::Pdf => vec!["png", "jpg", "docx", "pptx", "txt", "html", "zip"],
         FileCategory::Office => vec!["pdf", "docx", "xlsx", "pptx", "txt", "html", "zip"],
         FileCategory::Video => vec!["mp4", "webm", "mkv", "mov", "gif", "mp3", "wav", "zip"],
         FileCategory::Audio => vec!["mp3", "wav", "flac", "m4a", "ogg", "opus", "zip"],
@@ -234,6 +234,11 @@ pub fn convert_one(
         (FileCategory::Pdf, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff") => {
             convert_pdf_to_image(input, &out_path, &fmt, preset)
         }
+        // 2c. Built-in PDF → DOCX / PPTX / TXT / MD / HTML (zero LibreOffice required!)
+        (FileCategory::Pdf, "docx") => convert_pdf_to_docx(input, &out_path, engines),
+        (FileCategory::Pdf, "pptx") => convert_pdf_to_pptx(input, &out_path, engines),
+        (FileCategory::Pdf, "txt" | "md") => convert_pdf_to_txt(input, &out_path, engines),
+        (FileCategory::Pdf, "html") => convert_pdf_to_html(input, &out_path, engines),
         // 3. Built-in Subtitles: SRT ↔ VTT
         (FileCategory::Subtitle, "vtt") if in_ext == "srt" => convert_srt_to_vtt(input, &out_path),
         (FileCategory::Subtitle, "srt") if in_ext == "vtt" => convert_vtt_to_srt(input, &out_path),
@@ -251,7 +256,7 @@ pub fn convert_one(
             run_ffmpeg(input, &out_path, &fmt, preset, engines)
         }
         (FileCategory::Image, _) => run_ffmpeg(input, &out_path, &fmt, preset, engines),
-        // 7. Optional local LibreOffice / Pandoc (Office / PDF / HWP / Text→PDF/DOCX)
+        // 7. Office / PDF / Text→PDF/DOCX (LibreOffice / Pandoc / Word·PPT·Excel COM)
         (FileCategory::Office | FileCategory::Pdf, _) => {
             run_office_or_pandoc(input, &out_path, &fmt, engines)
         }
@@ -594,6 +599,401 @@ fn run_ffmpeg(
     }
 }
 
+fn render_pdf_pages_as_jpegs(input: &Path, max_pages: usize, target_w: u32) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+    let (total, w0, h0, rgba0) = crate::win_shell::render_pdf_page(input, 0, target_w)?;
+    let count = (total.max(1) as usize).min(max_pages);
+    let mut pages = Vec::with_capacity(count);
+
+    let encode_jpeg = |w: usize, h: usize, rgba: Vec<u8>| -> Result<(u32, u32, Vec<u8>), String> {
+        let buf = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+            .ok_or_else(|| "Failed to build image buffer from PDF page".to_string())?;
+        let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
+        let (iw, ih) = (rgb.width(), rgb.height());
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new(&mut out);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 85);
+        enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+        Ok((iw, ih, out))
+    };
+
+    pages.push(encode_jpeg(w0, h0, rgba0)?);
+    for idx in 1..count {
+        if let Ok((_t, w, h, rgba)) = crate::win_shell::render_pdf_page(input, idx, target_w) {
+            if let Ok(p) = encode_jpeg(w, h, rgba) {
+                pages.push(p);
+            }
+        }
+    }
+    Ok(pages)
+}
+
+/// Build a valid, zero-dependency `.docx` embedding each page JPEG at full content width.
+pub fn write_docx_from_jpegs(out_path: &Path, pages: &[(u32, u32, Vec<u8>)]) -> Result<(), String> {
+    let mut rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    let mut body = String::new();
+    // 6.5 inches usable width inside 1-inch margins on US Letter (1 inch = 914400 EMU)
+    let max_cx: u64 = 5_943_600;
+    let max_cy: u64 = 8_229_600;
+
+    for (i, (w, h, _)) in pages.iter().enumerate() {
+        let idx = i + 1;
+        let rid = format!("rId{idx}");
+        rels.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/page{idx}.jpg\"/>"
+        ));
+        let fw = (*w).max(1) as f64;
+        let fh = (*h).max(1) as f64;
+        let scale = (max_cx as f64 / fw).min(max_cy as f64 / fh);
+        let cx = (fw * scale).round() as u64;
+        let cy = (fh * scale).round() as u64;
+        let page_break = if i > 0 { "<w:r><w:br w:type=\"page\"/></w:r>" } else { "" };
+        body.push_str(&format!(
+            "<w:p>{page_break}<w:r><w:drawing>\
+             <wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+             <wp:extent cx=\"{cx}\" cy=\"{cy}\"/>\
+             <wp:docPr id=\"{idx}\" name=\"Page {idx}\"/>\
+             <a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+             <a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+             <pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+             <pic:nvPicPr><pic:cNvPr id=\"{idx}\" name=\"page{idx}.jpg\"/><pic:cNvPicPr/></pic:nvPicPr>\
+             <pic:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
+             <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
+             <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>\
+             </pic:pic></a:graphicData></a:graphic>\
+             </wp:inline></w:drawing></w:r></w:p>"
+        ));
+    }
+    rels.push_str("</Relationships>");
+
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+        <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\
+        <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+        </Types>";
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+        </Relationships>";
+    let document_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+         xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">\
+         <w:body>{body}<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/>\
+         <w:pgMar w:top=\"720\" w:right=\"720\" w:bottom=\"720\" w:left=\"720\"/></w:sectPr></w:body></w:document>"
+    );
+
+    let mut owned_names: Vec<String> = Vec::with_capacity(pages.len());
+    for i in 0..pages.len() {
+        owned_names.push(format!("word/media/page{}.jpg", i + 1));
+    }
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(4 + pages.len());
+    entries.push(("[Content_Types].xml", content_types.as_bytes()));
+    entries.push(("_rels/.rels", root_rels.as_bytes()));
+    entries.push(("word/document.xml", document_xml.as_bytes()));
+    entries.push(("word/_rels/document.xml.rels", rels.as_bytes()));
+    for (i, (_, _, bytes)) in pages.iter().enumerate() {
+        entries.push((owned_names[i].as_str(), bytes.as_slice()));
+    }
+    crate::zip_writer::write_zip_entries(out_path, &entries).map_err(|e| e.to_string())
+}
+
+/// Build a valid, zero-dependency `.pptx` placing each page JPEG cleanly on a 16:9 widescreen slide.
+pub fn write_pptx_from_jpegs(out_path: &Path, pages: &[(u32, u32, Vec<u8>)]) -> Result<(), String> {
+    // 16:9 slide size in EMU: 13.333 in × 7.5 in
+    let slide_cx: u64 = 12_192_000;
+    let slide_cy: u64 = 6_858_000;
+
+    let mut ct_overrides = String::new();
+    let mut pres_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    let mut sld_id_lst = String::new();
+    let mut slide_xmls: Vec<(String, String, String, String)> = Vec::with_capacity(pages.len());
+
+    for (i, (w, h, _)) in pages.iter().enumerate() {
+        let idx = i + 1;
+        let rid = format!("rId{idx}");
+        let sld_id = 256 + i;
+        ct_overrides.push_str(&format!(
+            "<Override PartName=\"/ppt/slides/slide{idx}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+        ));
+        pres_rels.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{idx}.xml\"/>"
+        ));
+        sld_id_lst.push_str(&format!("<p:sldId id=\"{sld_id}\" r:id=\"{rid}\"/>"));
+
+        let fw = (*w).max(1) as f64;
+        let fh = (*h).max(1) as f64;
+        let scale = (slide_cx as f64 / fw).min(slide_cy as f64 / fh);
+        let cx = (fw * scale).round() as u64;
+        let cy = (fh * scale).round() as u64;
+        let ox = (slide_cx.saturating_sub(cx)) / 2;
+        let oy = (slide_cy.saturating_sub(cy)) / 2;
+
+        let s_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+             xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
+             <p:cSld><p:spTree>\
+             <p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\
+             <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>\
+             <a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>\
+             <p:pic><p:nvPicPr><p:cNvPr id=\"2\" name=\"Slide {idx}\"/>\
+             <p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
+             <p:blipFill><a:blip r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\
+             <p:spPr><a:xfrm><a:off x=\"{ox}\" y=\"{oy}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
+             <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>\
+             </p:spTree></p:cSld></p:sld>"
+        );
+        let s_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+             <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/page{idx}.jpg\"/>\
+             </Relationships>"
+        );
+        slide_xmls.push((
+            format!("ppt/slides/slide{idx}.xml"),
+            s_xml,
+            format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+            s_rels,
+        ));
+    }
+    pres_rels.push_str("</Relationships>");
+
+    let content_types = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\
+         <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+         {ct_overrides}</Types>"
+    );
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+        </Relationships>";
+    let pres_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+         xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
+         <p:sldIdLst>{sld_id_lst}</p:sldIdLst>\
+         <p:sldSz cx=\"{slide_cx}\" cy=\"{slide_cy}\"/>\
+         <p:notesSz cx=\"{slide_cy}\" cy=\"{slide_cx}\"/></p:presentation>"
+    );
+
+    let media_names: Vec<String> = (0..pages.len())
+        .map(|i| format!("ppt/media/page{}.jpg", i + 1))
+        .collect();
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(4 + pages.len() * 3);
+    entries.push(("[Content_Types].xml", content_types.as_bytes()));
+    entries.push(("_rels/.rels", root_rels.as_bytes()));
+    entries.push(("ppt/presentation.xml", pres_xml.as_bytes()));
+    entries.push(("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()));
+    for (name, xml, rname, rxml) in &slide_xmls {
+        entries.push((name.as_str(), xml.as_bytes()));
+        entries.push((rname.as_str(), rxml.as_bytes()));
+    }
+    for (i, (_, _, bytes)) in pages.iter().enumerate() {
+        entries.push((media_names[i].as_str(), bytes.as_slice()));
+    }
+    crate::zip_writer::write_zip_entries(out_path, &entries).map_err(|e| e.to_string())
+}
+
+fn convert_pdf_to_docx(
+    input: &Path,
+    out_path: &Path,
+    engines: &DetectedEngines,
+) -> Result<String, String> {
+    if engines.libreoffice.is_some() || engines.pandoc.is_some() {
+        if let Ok(msg) = run_office_or_pandoc(input, out_path, "docx", engines) {
+            return Ok(msg);
+        }
+    }
+    if let Ok(msg) = try_office_com_convert(input, out_path, "docx") {
+        return Ok(msg);
+    }
+    // Always works offline on Windows 11 with zero external installs!
+    let pages = render_pdf_pages_as_jpegs(input, 50, 1280)?;
+    let n = pages.len();
+    write_docx_from_jpegs(out_path, &pages)?;
+    Ok(format!("Converted {n} PDF page(s) → .DOCX"))
+}
+
+fn convert_pdf_to_pptx(
+    input: &Path,
+    out_path: &Path,
+    engines: &DetectedEngines,
+) -> Result<String, String> {
+    if engines.libreoffice.is_some() || engines.pandoc.is_some() {
+        if let Ok(msg) = run_office_or_pandoc(input, out_path, "pptx", engines) {
+            return Ok(msg);
+        }
+    }
+    let pages = render_pdf_pages_as_jpegs(input, 60, 1280)?;
+    let n = pages.len();
+    write_pptx_from_jpegs(out_path, &pages)?;
+    Ok(format!("Converted {n} PDF page(s) → .PPTX"))
+}
+
+fn convert_pdf_to_txt(
+    input: &Path,
+    out_path: &Path,
+    engines: &DetectedEngines,
+) -> Result<String, String> {
+    if engines.libreoffice.is_some() || engines.pandoc.is_some() {
+        if let Ok(msg) = run_office_or_pandoc(input, out_path, "txt", engines) {
+            return Ok(msg);
+        }
+    }
+    // Lightweight built-in PDF literal text extraction (best-effort without external tools).
+    let bytes = fs::read(input).map_err(|e| e.to_string())?;
+    let text = extract_pdf_literal_text(&bytes);
+    if text.trim().is_empty() {
+        return Err("PDF uses compressed/image pages — convert to .DOCX, .PPTX, or .PNG instead (or install LibreOffice for OCR/text extraction).".to_string());
+    }
+    fs::write(out_path, text).map_err(|e| e.to_string())?;
+    Ok("Extracted text → .TXT".to_string())
+}
+
+fn convert_pdf_to_html(
+    input: &Path,
+    out_path: &Path,
+    engines: &DetectedEngines,
+) -> Result<String, String> {
+    if engines.libreoffice.is_some() || engines.pandoc.is_some() {
+        if let Ok(msg) = run_office_or_pandoc(input, out_path, "html", engines) {
+            return Ok(msg);
+        }
+    }
+    let pages = render_pdf_pages_as_jpegs(input, 20, 1100)?;
+    let mut html = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><style>body{background:#181c24;margin:0;padding:24px;text-align:center}img{max-width:96%;margin:0 auto 18px;display:block;box-shadow:0 6px 24px rgba(0,0,0,.45);border-radius:6px}</style></head><body>\n");
+    for (_, _, jpg) in &pages {
+        let b64 = base64_encode(jpg);
+        html.push_str(&format!("<img src=\"data:image/jpeg;base64,{b64}\"/>\n"));
+    }
+    html.push_str("</body></html>\n");
+    fs::write(out_path, html).map_err(|e| e.to_string())?;
+    Ok(format!("Converted {} PDF page(s) → .HTML", pages.len()))
+}
+
+fn extract_pdf_literal_text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut buf = Vec::new();
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => buf.push(b'\n'),
+                        b'r' => buf.push(b'\r'),
+                        b't' => buf.push(b'\t'),
+                        other => buf.push(other),
+                    }
+                } else if b == b'(' {
+                    depth += 1;
+                    buf.push(b);
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        buf.push(b);
+                    }
+                } else {
+                    buf.push(b);
+                }
+                i += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                let cleaned: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_graphic() || c.is_whitespace())
+                    .collect();
+                if cleaned.len() >= 3 {
+                    out.push_str(&cleaned);
+                    out.push('\n');
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn try_office_com_convert(input: &Path, out_path: &Path, fmt: &str) -> Result<String, String> {
+    let in_ext = ext_of(input);
+    let in_s = input.to_string_lossy().replace('\'', "''");
+    let out_s = out_path.to_string_lossy().replace('\'', "''");
+    let script = match (in_ext.as_str(), fmt) {
+        ("pdf" | "doc" | "docx" | "rtf" | "odt", "docx") => format!(
+            "$ErrorActionPreference='Stop'; $w=New-Object -ComObject Word.Application; $w.Visible=$false; $w.DisplayAlerts=0; \
+             try {{ $d=$w.Documents.Open('{in_s}',$false,$true); $d.SaveAs2('{out_s}',16); $d.Close($false) }} \
+             finally {{ $w.Quit() }}"
+        ),
+        ("doc" | "docx" | "rtf" | "odt", "pdf") => format!(
+            "$ErrorActionPreference='Stop'; $w=New-Object -ComObject Word.Application; $w.Visible=$false; $w.DisplayAlerts=0; \
+             try {{ $d=$w.Documents.Open('{in_s}',$false,$true); $d.ExportAsFixedFormat('{out_s}',17); $d.Close($false) }} \
+             finally {{ $w.Quit() }}"
+        ),
+        ("ppt" | "pptx" | "odp", "pdf") => format!(
+            "$ErrorActionPreference='Stop'; $p=New-Object -ComObject PowerPoint.Application; \
+             try {{ $pr=$p.Presentations.Open('{in_s}',$true,$false,$false); $pr.SaveAs('{out_s}',32); $pr.Close() }} \
+             finally {{ $p.Quit() }}"
+        ),
+        ("xls" | "xlsx" | "xlsm" | "ods", "pdf") => format!(
+            "$ErrorActionPreference='Stop'; $e=New-Object -ComObject Excel.Application; $e.Visible=$false; $e.DisplayAlerts=$false; \
+             try {{ $wb=$e.Workbooks.Open('{in_s}',$false,$true); $wb.ExportAsFixedFormat(0,'{out_s}'); $wb.Close($false) }} \
+             finally {{ $e.Quit() }}"
+        ),
+        _ => return Err("No matching Office COM conversion".to_string()),
+    };
+    let status = silent_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .status()
+        .map_err(|e| format!("Office COM launch failed: {e}"))?;
+    if status.success() && out_path.exists() {
+        Ok(format!("Converted via Microsoft Office → .{}", fmt.to_ascii_uppercase()))
+    } else {
+        Err("Microsoft Office COM conversion unavailable".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn try_office_com_convert(_input: &Path, _out_path: &Path, _fmt: &str) -> Result<String, String> {
+    Err("Office COM is Windows-only".to_string())
+}
+
 fn run_office_or_pandoc(
     input: &Path,
     out_path: &Path,
@@ -622,6 +1022,9 @@ fn run_office_or_pandoc(
         if status.success() {
             return Ok(format!("Converted via Pandoc → .{}", fmt.to_ascii_uppercase()));
         }
+    }
+    if let Ok(msg) = try_office_com_convert(input, out_path, fmt) {
+        return Ok(msg);
     }
     Err("LibreOffice or Pandoc not found locally for document conversion.".to_string())
 }
