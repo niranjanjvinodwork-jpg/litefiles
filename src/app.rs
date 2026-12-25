@@ -275,6 +275,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "delete", label: "Delete selected item(s)", shortcut: "Delete" },
     PaletteCommand { id: "refresh", label: "Refresh current folder", shortcut: "Ctrl+R" },
     PaletteCommand { id: "settings", label: "Settings & Plugins", shortcut: "Ctrl+," },
+    PaletteCommand { id: "convert", label: "Convert selected file (Format Wheel)", shortcut: "Ctrl+Shift+C" },
 ];
 
 pub struct App {
@@ -288,6 +289,10 @@ pub struct App {
     pub standalone_quicklook: bool,
     pub settings: crate::settings::Settings,
     pub settings_open: bool,
+    pub convert_wheel_open: bool,
+    pub convert_wheel_center: eframe::egui::Pos2,
+    pub convert_files: Vec<PathBuf>,
+    pub convert_rx: Option<std::sync::mpsc::Receiver<Vec<crate::convert::ConvertResult>>>,
     pub search: SearchState,
     pub clipboard: Option<Clipboard>,
     pub undo_stack: Vec<UndoAction>,
@@ -527,6 +532,10 @@ impl App {
             standalone_quicklook: false,
             settings,
             settings_open: false,
+            convert_wheel_open: false,
+            convert_wheel_center: eframe::egui::Pos2::new(500.0, 340.0),
+            convert_files: Vec::new(),
+            convert_rx: None,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -575,6 +584,10 @@ impl App {
             standalone_quicklook: true,
             settings,
             settings_open: false,
+            convert_wheel_open: false,
+            convert_wheel_center: eframe::egui::Pos2::new(450.0, 310.0),
+            convert_files: Vec::new(),
+            convert_rx: None,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -856,8 +869,55 @@ impl App {
         }
     }
 
+    pub fn start_convert_wheel(&mut self, fmt: &str, ctx: &eframe::egui::Context) {
+        let files = std::mem::take(&mut self.convert_files);
+        self.convert_wheel_open = false;
+        if files.is_empty() {
+            return;
+        }
+        let target = fmt.to_string();
+        let wake = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.convert_rx = Some(rx);
+        self.set_status(
+            format!("Converting {} file(s) → .{}…", files.len(), fmt.to_ascii_uppercase()),
+            false,
+        );
+        std::thread::spawn(move || {
+            let eng = crate::engines::DetectedEngines::detect();
+            let preset = crate::convert::ConvertPreset::default();
+            let res = crate::convert::convert_batch(&files, &target, &preset, &eng);
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+    }
+
     pub fn poll_worker(&mut self) -> bool {
         let mut dirty = false;
+        if let Some(rx) = self.convert_rx.take() {
+            match rx.try_recv() {
+                Ok(results) => {
+                    dirty = true;
+                    let ok = results.iter().filter(|r| r.ok).count();
+                    let err = results.len() - ok;
+                    self.reload_active();
+                    if err == 0 {
+                        self.set_status(format!("Converted {ok} file(s)!"), false);
+                    } else {
+                        let first_err = results
+                            .iter()
+                            .find(|r| !r.ok)
+                            .map(|r| r.message.as_str())
+                            .unwrap_or("conversion failed");
+                        self.set_status(format!("{ok} ok, {err} failed: {first_err}"), true);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.convert_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         while let Some(msg) = self.worker.try_recv() {
             dirty = true;
             match msg {
@@ -1336,6 +1396,16 @@ impl App {
             }
             "settings" => {
                 self.settings_open = true;
+            }
+            "convert" => {
+                if let Some(e) = self.active_tab().selected_entry() {
+                    if !e.is_dir {
+                        self.convert_files = vec![e.path.clone()];
+                        self.convert_wheel_open = true;
+                    } else {
+                        self.set_status("Select a file to convert", true);
+                    }
+                }
             }
             _ => {}
         }

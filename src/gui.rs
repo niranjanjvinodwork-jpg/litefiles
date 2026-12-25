@@ -174,6 +174,7 @@ impl eframe::App for App {
         // Modals / Overlays
         render_quicklook_modal(self, ctx);
         render_settings_modal(self, ctx);
+        render_convert_wheel(self, ctx);
         render_properties_modal(self, ctx);
         render_palette_modal(self, ctx);
         render_search_modal(self, ctx);
@@ -226,7 +227,7 @@ impl eframe::App for App {
 }
 
 fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
-    let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active || app.settings_open;
+    let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active || app.settings_open || app.convert_wheel_open;
     let text_focused = ctx.wants_keyboard_input();
 
     ctx.input(|i| {
@@ -234,9 +235,21 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
             app.settings_open = !app.settings_open;
             return;
         }
+        if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::C) {
+            if let Some(e) = app.active_tab().selected_entry() {
+                if !e.is_dir {
+                    app.convert_files = vec![e.path.clone()];
+                    app.convert_wheel_center = i.pointer.hover_pos().unwrap_or_else(|| i.screen_rect().center());
+                    app.convert_wheel_open = true;
+                }
+            }
+            return;
+        }
         if i.key_pressed(Key::Escape) {
             if app.dragging.is_some() {
                 app.dragging = None;
+            } else if app.convert_wheel_open {
+                app.convert_wheel_open = false;
             } else if app.settings_open {
                 app.settings_open = false;
             } else if app.properties.is_some() {
@@ -652,6 +665,17 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
 
+        if ui.button("Convert").on_hover_text("Convert selected file with Format Wheel (Ctrl+Shift+C)").clicked() {
+            if let Some(e) = app.active_tab().selected_entry() {
+                if !e.is_dir {
+                    app.convert_files = vec![e.path.clone()];
+                    app.convert_wheel_center = ui.ctx().screen_rect().center();
+                    app.convert_wheel_open = true;
+                } else {
+                    app.set_status("Select a file to convert", true);
+                }
+            }
+        }
         if ui.button("Settings").on_hover_text("Settings & Plugins (Ctrl+,)").clicked() {
             app.settings_open = !app.settings_open;
         }
@@ -1138,6 +1162,10 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                         ctx_action = Some(("preview", entry.clone()));
                                         ui.close_menu();
                                     }
+                                    if !entry.is_dir && ui.button("Convert… (Format Wheel)").clicked() {
+                                        ctx_action = Some(("convert", entry.clone()));
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Open in Terminal").clicked() {
                                         ctx_action = Some(("terminal", entry.clone()));
                                         ui.close_menu();
@@ -1275,6 +1303,11 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                     "preview" => {
                         app.quicklook_open = true;
                         app.request_preview_if_enabled();
+                    }
+                    "convert" => {
+                        app.convert_files = vec![e.path];
+                        app.convert_wheel_center = ui.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ui.ctx().screen_rect().center());
+                        app.convert_wheel_open = true;
                     }
                     "terminal" => {
                         let target_dir = if e.is_dir { e.path } else { app.active_tab().path.clone() };
@@ -2800,6 +2833,110 @@ fn render_settings_modal(app: &mut App, ctx: &egui::Context) {
     }
     if close {
         app.settings_open = false;
+    }
+}
+
+fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
+    if !app.convert_wheel_open || app.convert_files.is_empty() {
+        return;
+    }
+    let targets = crate::convert::targets_for_files(&app.convert_files);
+    let n = targets.len();
+    if n == 0 {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let outer_r = 128.0_f32;
+    let inner_r = 46.0_f32;
+    let center = Pos2::new(
+        app.convert_wheel_center
+            .x
+            .clamp(screen.left() + outer_r + 14.0, screen.right() - outer_r - 14.0),
+        app.convert_wheel_center
+            .y
+            .clamp(screen.top() + outer_r + 14.0, screen.bottom() - outer_r - 14.0),
+    );
+    let tau = std::f32::consts::TAU;
+    let half_pi = std::f32::consts::FRAC_PI_2;
+
+    let mut pick: Option<&'static str> = None;
+    let mut dismiss = false;
+
+    egui::Area::new(egui::Id::new("litefiles_convert_wheel"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(110));
+
+            let ptr = ui.input(|i| i.pointer.hover_pos());
+            let released = ui.input(|i| i.pointer.any_released());
+            let clicked = resp.clicked();
+
+            let hovered_idx = ptr.and_then(|p| {
+                let d = p - center;
+                let dist = d.length();
+                if dist >= inner_r && dist <= outer_r + 14.0 {
+                    let mut angle = d.y.atan2(d.x) + half_pi;
+                    if angle < 0.0 {
+                        angle += tau;
+                    }
+                    Some(((angle / tau) * (n as f32)).floor() as usize % n)
+                } else {
+                    None
+                }
+            });
+
+            painter.circle_filled(center, outer_r, Color32::from_rgba_unmultiplied(28, 32, 42, 248));
+            painter.circle_stroke(center, outer_r, Stroke::new(1.5_f32, ACCENT.linear_multiply(0.6)));
+
+            let step = tau / (n as f32);
+            for (i, fmt) in targets.iter().enumerate() {
+                let start_a = -half_pi + step * (i as f32);
+                let mid_a = start_a + step * 0.5;
+                let is_hover = hovered_idx == Some(i);
+
+                let p_in = center + Vec2::new(start_a.cos(), start_a.sin()) * inner_r;
+                let p_out = center + Vec2::new(start_a.cos(), start_a.sin()) * outer_r;
+                painter.line_segment([p_in, p_out], Stroke::new(1.0_f32, BORDER));
+
+                let lbl_pos = center + Vec2::new(mid_a.cos(), mid_a.sin()) * ((inner_r + outer_r) * 0.5);
+                if is_hover {
+                    painter.circle_filled(lbl_pos, 26.0, ACCENT);
+                }
+                painter.text(
+                    lbl_pos,
+                    Align2::CENTER_CENTER,
+                    fmt.to_ascii_uppercase(),
+                    FontId::proportional(12.5),
+                    if is_hover { Color32::from_rgb(10, 15, 25) } else { TEXT_PRIMARY },
+                );
+            }
+
+            painter.circle_filled(center, inner_r, BG_WINDOW);
+            painter.circle_stroke(center, inner_r, Stroke::new(1.2_f32, ACCENT.linear_multiply(0.6)));
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "Convert\n(Esc)",
+                FontId::proportional(11.0),
+                TEXT_PRIMARY,
+            );
+
+            if clicked || released {
+                if let Some(i) = hovered_idx {
+                    pick = Some(targets[i]);
+                } else if clicked {
+                    dismiss = true;
+                }
+            }
+        });
+
+    if let Some(fmt) = pick {
+        app.start_convert_wheel(fmt, ctx);
+    } else if dismiss {
+        app.convert_wheel_open = false;
     }
 }
 
