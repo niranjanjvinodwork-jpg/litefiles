@@ -153,7 +153,9 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
-                if self.dual_pane {
+                if self.home_view_open {
+                    render_home_view(self, ui);
+                } else if self.dual_pane {
                     let avail = ui.available_size();
                     let gap = 8.0;
                     let each_w = ((avail.x - gap) / 2.0).max(160.0);
@@ -687,7 +689,7 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
             ))
             .width(92.0)
             .show_ui(ui, |ui| {
-                for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+                for key in [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created] {
                     if ui.selectable_label(app.active_tab().sort_key == key, key.label()).clicked() {
                         app.active_tab_mut().sort_key = key;
                         app.active_tab_mut().resort();
@@ -903,6 +905,7 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     let drag_src = app.dragging.clone();
     let copy_key = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     let mut nav_target = None;
+    let mut open_home = false;
     let mut drop_target: Option<PathBuf> = None;
     let mut open_network = false;
 
@@ -910,9 +913,18 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         // Section 1: Home, Gallery, OneDrive (<Name> - Personal)
         for item in &app.top_items {
             let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
-            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            let is_active = if item.icon == QuickIcon::Home {
+                app.home_view_open
+            } else {
+                !app.home_view_open && active_path == item.path
+            };
+            let (clicked, dropped) = sidebar_row(ui, item, is_active, can_drop);
             if clicked {
-                nav_target = Some(item.path.clone());
+                if item.icon == QuickIcon::Home {
+                    open_home = true;
+                } else {
+                    nav_target = Some(item.path.clone());
+                }
             }
             if dropped {
                 drop_target = Some(item.path.clone());
@@ -926,7 +938,7 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         // Section 2: Quick Access / Pinned & Explorer folders
         for item in &app.quick_access {
             let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
-            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            let (clicked, dropped) = sidebar_row(ui, item, !app.home_view_open && active_path == item.path, can_drop);
             if clicked {
                 nav_target = Some(item.path.clone());
             }
@@ -944,7 +956,7 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         for item in &app.drives {
             let can_drop = drag_src.as_ref().map_or(false, |s| s != &item.path);
-            let (clicked, dropped) = sidebar_row(ui, item, active_path == item.path, can_drop);
+            let (clicked, dropped) = sidebar_row(ui, item, !app.home_view_open && active_path == item.path, can_drop);
             if clicked {
                 nav_target = Some(item.path.clone());
             }
@@ -976,7 +988,12 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
     if let (Some(src), Some(dst)) = (drag_src, drop_target) {
         app.drop_item_into(src, dst, copy_key);
         app.dragging = None;
+    } else if open_home {
+        app.home_view_open = true;
+        app.worker.request_recent_files();
+        app.worker.request_explorer_quick_access();
     } else if let Some(p) = nav_target {
+        app.home_view_open = false;
         app.navigate_active(p);
     } else if open_network {
         #[cfg(windows)]
@@ -988,6 +1005,150 @@ fn render_sidebar(app: &mut App, ui: &mut egui::Ui) {
         #[cfg(not(windows))]
         {
             app.set_status("Network browsing is Windows-only", false);
+        }
+    }
+}
+
+fn render_home_view(app: &mut App, ui: &mut egui::Ui) {
+    let mut open_folder: Option<PathBuf> = None;
+    let mut open_file: Option<PathBuf> = None;
+    let mut reveal_file: Option<PathBuf> = None;
+    let mut refresh_sync = false;
+
+    ScrollArea::vertical().id_salt("home_dashboard_scroll").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Home").size(20.0).strong().color(TEXT_PRIMARY));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Sync Explorer & Refresh").clicked() {
+                    refresh_sync = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        // Synced Quick Access Folders Grid
+        ui.label(RichText::new("QUICK ACCESS FOLDERS").size(10.5).strong().color(TEXT_MUTED));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for item in &app.quick_access {
+                let btn = egui::Button::new(RichText::new(&item.label).size(12.5).color(TEXT_PRIMARY))
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(118.0, 34.0));
+                if ui.add(btn).clicked() {
+                    open_folder = Some(item.path.clone());
+                }
+            }
+        });
+
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("RECENT & RECENTLY INSTALLED FILES")
+                    .size(10.5)
+                    .strong()
+                    .color(TEXT_MUTED),
+            );
+            ui.label(
+                RichText::new("(Downloads, Desktop, Documents — sorted by install time)")
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(6.0);
+
+        if app.recent_items.is_empty() {
+            ui.label(
+                RichText::new("Scanning recent files… Click 'Sync Explorer & Refresh' to update.")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            let now = std::time::SystemTime::now();
+            for entry in &app.recent_items {
+                let ext = entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_installer = matches!(ext.as_str(), "exe" | "msi" | "msix" | "appx" | "appxbundle");
+                let ts = entry.created.or(entry.modified);
+                let is_new = ts
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| d.as_secs() < 86_400)
+                    .unwrap_or(false);
+
+                let resp = Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&entry.name).size(12.5).color(TEXT_PRIMARY));
+                            if is_new {
+                                ui.label(
+                                    RichText::new("NEW")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(72, 210, 132)),
+                                );
+                            }
+                            if is_installer {
+                                ui.label(
+                                    RichText::new("INSTALLER")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Folder").clicked() {
+                                    reveal_file = Some(entry.path.clone());
+                                }
+                                if ui.small_button("Open").clicked() {
+                                    open_file = Some(entry.path.clone());
+                                }
+                                ui.label(
+                                    RichText::new(format_size(entry.size))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                if let Some(t) = ts {
+                                    ui.label(
+                                        RichText::new(format_time(Some(t)))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                    })
+                    .response;
+                if resp.double_clicked() {
+                    open_file = Some(entry.path.clone());
+                }
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    if refresh_sync {
+        app.worker.request_explorer_quick_access();
+        app.worker.request_recent_files();
+        app.set_status("Syncing Explorer folders & recent files…", false);
+    } else if let Some(dir) = open_folder {
+        app.home_view_open = false;
+        app.navigate_active(dir);
+    } else if let Some(f) = open_file {
+        if let Err(e) = crate::app::open_with_system(&f) {
+            app.set_status(e, true);
+        }
+    } else if let Some(f) = reveal_file {
+        if let Some(parent) = f.parent() {
+            app.home_view_open = false;
+            app.pending_select_path = Some(f.clone());
+            app.navigate_active(parent.to_path_buf());
         }
     }
 }
@@ -2789,6 +2950,53 @@ fn render_settings_modal(app: &mut App, ctx: &egui::Context) {
                         {
                             changed = true;
                             crate::settings::sync_windows_startup(app.settings.start_with_windows);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("SYNC & UPDATES").size(10.5).strong().color(ACCENT));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("LiteFiles v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if ui.button("Sync Explorer folders").clicked() {
+                                app.worker.request_explorer_quick_access();
+                                app.worker.request_recent_files();
+                                app.set_status("Syncing Explorer folders & recent files…", false);
+                            }
+                            if ui.button("Check for updates").clicked() {
+                                app.update_status = crate::updater::UpdateStatus::Checking;
+                                app.update_rx = Some(crate::updater::spawn_check_updates());
+                            }
+                        });
+                        match &app.update_status {
+                            crate::updater::UpdateStatus::Idle => {}
+                            crate::updater::UpdateStatus::Checking => {
+                                ui.label(RichText::new("Checking GitHub for updates…").size(11.0).color(TEXT_MUTED));
+                            }
+                            crate::updater::UpdateStatus::UpToDate(msg) => {
+                                ui.label(RichText::new(msg).size(11.0).color(Color32::from_rgb(72, 210, 132)));
+                            }
+                            crate::updater::UpdateStatus::Error(err) => {
+                                ui.label(RichText::new(err).size(11.0).color(Color32::from_rgb(242, 118, 96)));
+                            }
+                            crate::updater::UpdateStatus::Available { label, url } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).size(11.0).color(ACCENT));
+                                    if ui.button("Open download page").clicked() {
+                                        crate::updater::open_url(url);
+                                    }
+                                });
+                            }
                         }
                     });
 

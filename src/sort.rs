@@ -5,6 +5,7 @@ pub enum SortKey {
     Name,
     Size,
     Modified,
+    Created,
 }
 
 impl SortKey {
@@ -13,6 +14,7 @@ impl SortKey {
             SortKey::Name => "Name",
             SortKey::Size => "Size",
             SortKey::Modified => "Modified",
+            SortKey::Created => "Installed",
         }
     }
 }

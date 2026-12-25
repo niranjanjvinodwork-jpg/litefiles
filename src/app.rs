@@ -318,6 +318,10 @@ pub struct App {
     pub top_items: Vec<QuickItem>,
     pub quick_access: Vec<QuickItem>,
     pub drives: Vec<QuickItem>,
+    pub home_view_open: bool,
+    pub recent_items: Vec<crate::fs_worker::DirEntryItem>,
+    pub update_status: crate::updater::UpdateStatus,
+    pub update_rx: Option<std::sync::mpsc::Receiver<crate::updater::UpdateStatus>>,
     pub status: Option<(String, Instant, bool)>,
     pub worker: FsWorker,
 }
@@ -572,11 +576,16 @@ impl App {
             top_items: top_sidebar_items(),
             quick_access: quick_access_dirs(),
             drives: available_drives(),
+            home_view_open: false,
+            recent_items: Vec::new(),
+            update_status: crate::updater::UpdateStatus::Idle,
+            update_rx: None,
             status: None,
             worker,
         };
         app.reload_pane(0);
         app.worker.request_explorer_quick_access();
+        app.worker.request_recent_files();
         app
     }
 
@@ -632,6 +641,10 @@ impl App {
             top_items: Vec::new(),
             quick_access: Vec::new(),
             drives: Vec::new(),
+            home_view_open: false,
+            recent_items: Vec::new(),
+            update_status: crate::updater::UpdateStatus::Idle,
+            update_rx: None,
             status: None,
             worker,
         };
@@ -937,6 +950,30 @@ impl App {
 
     pub fn poll_worker(&mut self) -> bool {
         let mut dirty = false;
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(status) => {
+                    dirty = true;
+                    match &status {
+                        crate::updater::UpdateStatus::Available { label, .. } => {
+                            self.set_status(label.clone(), false);
+                        }
+                        crate::updater::UpdateStatus::UpToDate(msg) => {
+                            self.set_status(msg.clone(), false);
+                        }
+                        crate::updater::UpdateStatus::Error(err) => {
+                            self.set_status(err.clone(), true);
+                        }
+                        _ => {}
+                    }
+                    self.update_status = status;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.update_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         if let Some(rx) = self.convert_rx.take() {
             match rx.try_recv() {
                 Ok(results) => {
@@ -1097,15 +1134,20 @@ impl App {
                         let mut merged = Vec::new();
                         for (label, path) in items {
                             let icon = icon_for_folder(&label);
-                            merged.push(QuickItem {
-                                label,
-                                path,
-                                icon,
-                                pinned: true,
-                            });
+                            if !merged.iter().any(|q: &QuickItem| q.path == path) {
+                                merged.push(QuickItem {
+                                    label,
+                                    path,
+                                    icon,
+                                    pinned: true,
+                                });
+                            }
                         }
                         self.quick_access = merged;
                     }
+                }
+                WorkerResponse::RecentFilesLoaded { items } => {
+                    self.recent_items = items;
                 }
                 WorkerResponse::PdfPageLoaded {
                     generation,

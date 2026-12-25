@@ -19,6 +19,7 @@ pub struct DirEntryItem {
     pub is_hidden: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
     pub mode: u32,
 }
 
@@ -46,6 +47,7 @@ pub enum WorkerRequest {
         max_results: usize,
     },
     LoadExplorerQuickAccess,
+    LoadRecentFiles,
     LoadPdfPage {
         generation: u64,
         path: PathBuf,
@@ -143,6 +145,9 @@ pub enum WorkerResponse {
     },
     ExplorerQuickAccessLoaded {
         items: Vec<(String, PathBuf)>,
+    },
+    RecentFilesLoaded {
+        items: Vec<DirEntryItem>,
     },
     PdfPageLoaded {
         generation: u64,
@@ -286,6 +291,11 @@ impl FsWorker {
                             let _ = io_res_tx.send(WorkerResponse::ExplorerQuickAccessLoaded { items });
                             wake_ui(&io_wake);
                         }
+                        WorkerRequest::LoadRecentFiles => {
+                            let items = read_recent_installed_files(30);
+                            let _ = io_res_tx.send(WorkerResponse::RecentFilesLoaded { items });
+                            wake_ui(&io_wake);
+                        }
                         _ => {}
                     }
                 }
@@ -394,6 +404,10 @@ impl FsWorker {
         let _ = self.tx_io.send(WorkerRequest::LoadExplorerQuickAccess);
     }
 
+    pub fn request_recent_files(&self) {
+        let _ = self.tx_io.send(WorkerRequest::LoadRecentFiles);
+    }
+
     pub fn request_pdf_page(&self, path: PathBuf, page_index: usize, max_width: u32) -> u64 {
         let generation = self.pdf_gen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let _ = self.tx_pdf.send(WorkerRequest::LoadPdfPage {
@@ -500,7 +514,7 @@ pub fn read_dir_sorted(
         } else {
             meta
         };
-        let (is_dir, size, modified, mode) = match target_meta {
+        let (is_dir, size, modified, created, mode) = match target_meta {
             Some(m) => {
                 #[cfg(unix)]
                 let mode = {
@@ -509,9 +523,9 @@ pub fn read_dir_sorted(
                 };
                 #[cfg(not(unix))]
                 let mode = 0;
-                (m.is_dir(), m.len(), m.modified().ok(), mode)
+                (m.is_dir(), m.len(), m.modified().ok(), m.created().ok(), mode)
             }
-            None => (false, 0, None, 0),
+            None => (false, 0, None, None, 0),
         };
 
         items.push(DirEntryItem {
@@ -522,6 +536,7 @@ pub fn read_dir_sorted(
             is_hidden,
             size,
             modified,
+            created,
             mode,
         });
     }
@@ -560,9 +575,92 @@ pub fn sort_entries(entries: &mut [DirEntryItem], sort_key: SortKey, sort_desc: 
                 .modified
                 .cmp(&b.modified)
                 .then_with(|| natural_cmp(&a.name, &b.name)),
+            SortKey::Created => a
+                .created
+                .or(a.modified)
+                .cmp(&b.created.or(b.modified))
+                .then_with(|| natural_cmp(&a.name, &b.name)),
         };
         if sort_desc { ord.reverse() } else { ord }
     });
+}
+
+/// Fast top-level scan of Downloads, Desktop, and Documents (including OneDrive redirections)
+/// to surface recently downloaded/installed files in the Home view (~0% idle CPU).
+pub fn read_recent_installed_files(limit: usize) -> Vec<DirEntryItem> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let onedrive = std::env::var_os("OneDrive")
+        .or_else(|| std::env::var_os("OneDriveConsumer"))
+        .or_else(|| std::env::var_os("OneDriveCommercial"))
+        .map(PathBuf::from);
+
+    let mut dirs = Vec::new();
+    if let Some(h) = home {
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            let p = h.join(sub);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(od) = onedrive {
+        for sub in ["Desktop", "Documents", "Downloads"] {
+            let p = od.join(sub);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd.take(400) {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            if is_hidden_from_meta(&name, Some(&meta)) {
+                continue;
+            }
+            let modified = meta.modified().ok();
+            let created = meta.created().ok();
+            items.push(DirEntryItem {
+                name,
+                path,
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                size: meta.len(),
+                modified,
+                created,
+                mode: 0,
+            });
+        }
+    }
+
+    items.sort_unstable_by(|a, b| {
+        b.created
+            .or(b.modified)
+            .cmp(&a.created.or(a.modified))
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
+    items.truncate(limit);
+    items
 }
 
 fn read_preview(path: &Path, max_bytes: usize, flags: &crate::settings::PreviewFlags) -> PreviewData {

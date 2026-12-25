@@ -12,6 +12,7 @@ mod pdf_writer;
 mod quicklook_win;
 mod settings;
 mod sort;
+mod updater;
 mod win_drag;
 mod win_shell;
 mod zip_writer;

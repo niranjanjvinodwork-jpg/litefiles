@@ -306,7 +306,13 @@ mod imp {
                 if ($i.IsFolder -and $i.Path -and (Test-Path -LiteralPath $i.Path)) { \
                     Write-Output ($i.Name + '|' + $i.Path) \
                 } \
-            } }";
+            } }; \
+            foreach ($k in @('shell:Desktop','shell:Downloads','shell:Personal','shell:My Pictures','shell:My Videos','shell:My Music')) { \
+                $f = $s.Namespace($k); \
+                if ($f -and $f.Self.Path -and (Test-Path -LiteralPath $f.Self.Path)) { \
+                    Write-Output ($f.Self.Name + '|' + $f.Self.Path) \
+                } \
+            }";
 
         let Ok(out) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
