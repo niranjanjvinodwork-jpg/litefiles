@@ -290,9 +290,13 @@ pub struct App {
     pub settings: crate::settings::Settings,
     pub settings_open: bool,
     pub convert_wheel_open: bool,
+    pub convert_wheel_opened_at: Option<Instant>,
+    pub convert_wheel_back: bool,
     pub convert_wheel_center: eframe::egui::Pos2,
     pub convert_files: Vec<PathBuf>,
     pub convert_rx: Option<std::sync::mpsc::Receiver<Vec<crate::convert::ConvertResult>>>,
+    pub ctrl_down_prev: bool,
+    pub ctrl_used_combo: bool,
     pub search: SearchState,
     pub clipboard: Option<Clipboard>,
     pub undo_stack: Vec<UndoAction>,
@@ -533,9 +537,13 @@ impl App {
             settings,
             settings_open: false,
             convert_wheel_open: false,
+            convert_wheel_opened_at: None,
+            convert_wheel_back: false,
             convert_wheel_center: eframe::egui::Pos2::new(500.0, 340.0),
             convert_files: Vec::new(),
             convert_rx: None,
+            ctrl_down_prev: false,
+            ctrl_used_combo: false,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -585,9 +593,13 @@ impl App {
             settings,
             settings_open: false,
             convert_wheel_open: false,
+            convert_wheel_opened_at: None,
+            convert_wheel_back: false,
             convert_wheel_center: eframe::egui::Pos2::new(450.0, 310.0),
             convert_files: Vec::new(),
             convert_rx: None,
+            ctrl_down_prev: false,
+            ctrl_used_combo: false,
             search: SearchState::default(),
             clipboard: None,
             undo_stack: Vec::new(),
@@ -869,9 +881,21 @@ impl App {
         }
     }
 
+    pub fn open_convert_wheel(&mut self, files: Vec<PathBuf>, center: eframe::egui::Pos2) {
+        if files.is_empty() {
+            return;
+        }
+        self.convert_files = files;
+        self.convert_wheel_center = center;
+        self.convert_wheel_back = false;
+        self.convert_wheel_opened_at = Some(Instant::now());
+        self.convert_wheel_open = true;
+    }
+
     pub fn start_convert_wheel(&mut self, fmt: &str, ctx: &eframe::egui::Context) {
         let files = std::mem::take(&mut self.convert_files);
         self.convert_wheel_open = false;
+        self.convert_wheel_opened_at = None;
         if files.is_empty() {
             return;
         }

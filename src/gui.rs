@@ -230,7 +230,40 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
     let modal_open = app.input.is_some() || app.confirm.is_some() || app.palette_open || app.search.active || app.settings_open || app.convert_wheel_open;
     let text_focused = ctx.wants_keyboard_input();
 
+    // Standalone Ctrl tap (press + release without pressing any other key) toggles the Filee radial wheel!
+    let (ctrl_now, any_key_event) = ctx.input(|i| {
+        let key_evt = i.events.iter().any(|ev| {
+            matches!(ev, egui::Event::Key { pressed: true, .. })
+        });
+        (i.modifiers.ctrl, key_evt)
+    });
+    if ctrl_now && !app.ctrl_down_prev {
+        app.ctrl_used_combo = false;
+    }
+    if ctrl_now && any_key_event {
+        app.ctrl_used_combo = true;
+    }
+    let ctrl_tapped = !ctrl_now && app.ctrl_down_prev && !app.ctrl_used_combo;
+    app.ctrl_down_prev = ctrl_now;
+    if ctrl_tapped && !text_focused && !app.input.is_some() && !app.confirm.is_some() && !app.palette_open && !app.settings_open {
+        if app.convert_wheel_open {
+            app.convert_wheel_open = false;
+            app.convert_wheel_opened_at = None;
+        } else if let Some(entry) = app.active_tab().selected_entry() {
+            if !entry.is_dir {
+                let p = entry.path.clone();
+                let center = ctx.input(|i| i.pointer.hover_pos().unwrap_or_else(|| i.screen_rect().center()));
+                app.open_convert_wheel(vec![p], center);
+            }
+        }
+        return;
+    }
+
     ctx.input(|i| {
+        if app.convert_wheel_open && i.key_pressed(Key::Tab) {
+            app.convert_wheel_back = !app.convert_wheel_back;
+            return;
+        }
         if i.modifiers.command && i.key_pressed(Key::Comma) {
             app.settings_open = !app.settings_open;
             return;
@@ -238,9 +271,9 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
         if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::C) {
             if let Some(e) = app.active_tab().selected_entry() {
                 if !e.is_dir {
-                    app.convert_files = vec![e.path.clone()];
-                    app.convert_wheel_center = i.pointer.hover_pos().unwrap_or_else(|| i.screen_rect().center());
-                    app.convert_wheel_open = true;
+                    let center = i.pointer.hover_pos().unwrap_or_else(|| i.screen_rect().center());
+                    let p = e.path.clone();
+                    app.open_convert_wheel(vec![p], center);
                 }
             }
             return;
@@ -250,6 +283,7 @@ fn handle_shortcuts(app: &mut App, ctx: &egui::Context) {
                 app.dragging = None;
             } else if app.convert_wheel_open {
                 app.convert_wheel_open = false;
+                app.convert_wheel_opened_at = None;
             } else if app.settings_open {
                 app.settings_open = false;
             } else if app.properties.is_some() {
@@ -665,12 +699,12 @@ fn render_toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
 
-        if ui.button("Convert").on_hover_text("Convert selected file with Format Wheel (Ctrl+Shift+C)").clicked() {
+        if ui.button("Convert").on_hover_text("Convert selected file (Tap Ctrl or Ctrl+Shift+C)").clicked() {
             if let Some(e) = app.active_tab().selected_entry() {
                 if !e.is_dir {
-                    app.convert_files = vec![e.path.clone()];
-                    app.convert_wheel_center = ui.ctx().screen_rect().center();
-                    app.convert_wheel_open = true;
+                    let p = e.path.clone();
+                    let center = ui.ctx().screen_rect().center();
+                    app.open_convert_wheel(vec![p], center);
                 } else {
                     app.set_status("Select a file to convert", true);
                 }
@@ -1305,9 +1339,8 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                         app.request_preview_if_enabled();
                     }
                     "convert" => {
-                        app.convert_files = vec![e.path];
-                        app.convert_wheel_center = ui.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ui.ctx().screen_rect().center());
-                        app.convert_wheel_open = true;
+                        let center = ui.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ui.ctx().screen_rect().center());
+                        app.open_convert_wheel(vec![e.path], center);
                     }
                     "terminal" => {
                         let target_dir = if e.is_dir { e.path } else { app.active_tab().path.clone() };
@@ -2836,30 +2869,138 @@ fn render_settings_modal(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+fn slice_display_label(fmt: &str) -> (&'static str, &'static str) {
+    match fmt {
+        "png" => ("PNG", ""),
+        "jpg" | "jpeg" => ("JPG", ""),
+        "webp" => ("WEBP", ""),
+        "gif" => ("GIF", ""),
+        "bmp" => ("BMP", ""),
+        "ico" => ("ICO", ""),
+        "tiff" | "tif" => ("TIFF", ""),
+        "pdf" => ("PDF", ""),
+        "docx" => ("DOCX", ""),
+        "xlsx" => ("XLSX", ""),
+        "pptx" => ("PPTX", "slides"),
+        "txt" => ("TXT", ""),
+        "md" => ("Markdown", ""),
+        "html" => ("HTML", ""),
+        "csv" => ("CSV", ""),
+        "tsv" => ("TSV", ""),
+        "json" => ("JSON", ""),
+        "srt" => ("SRT", ""),
+        "vtt" => ("WebVTT", "VTT"),
+        "mp4" => ("MP4", "video"),
+        "webm" => ("WEBM", "video"),
+        "mkv" => ("MKV", "video"),
+        "mov" => ("MOV", "video"),
+        "mp3" => ("MP3", "audio"),
+        "wav" => ("WAV", "audio"),
+        "flac" => ("FLAC", "audio"),
+        "m4a" => ("M4A", "audio"),
+        "ogg" => ("OGG", "audio"),
+        "opus" => ("OPUS", "audio"),
+        "epub" => ("EPUB", "ebook"),
+        "mobi" => ("MOBI", "ebook"),
+        "azw3" => ("AZW3", "ebook"),
+        "zip" => ("ZIP", "archive"),
+        _ => ("FILE", ""),
+    }
+}
+
+fn draw_donut_wedge(
+    painter: &Painter,
+    center: Pos2,
+    r_in: f32,
+    r_out: f32,
+    a0: f32,
+    a1: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let segs = 14usize;
+    let mut pts = Vec::with_capacity((segs + 1) * 2);
+    for s in 0..=segs {
+        let t = (s as f32) / (segs as f32);
+        let a = a0 + (a1 - a0) * t;
+        pts.push(center + Vec2::new(a.cos(), a.sin()) * r_out);
+    }
+    for s in (0..=segs).rev() {
+        let t = (s as f32) / (segs as f32);
+        let a = a0 + (a1 - a0) * t;
+        pts.push(center + Vec2::new(a.cos(), a.sin()) * r_in);
+    }
+    painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    // Hairline divider rays for clean glass wedge separation
+    let p_in0 = center + Vec2::new(a0.cos(), a0.sin()) * r_in;
+    let p_out0 = center + Vec2::new(a0.cos(), a0.sin()) * r_out;
+    painter.line_segment([p_in0, p_out0], stroke);
+}
+
 fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
     if !app.convert_wheel_open || app.convert_files.is_empty() {
         return;
     }
-    let targets = crate::convert::targets_for_files(&app.convert_files);
-    let n = targets.len();
+
+    // Smooth ease-out cubic open animation (150ms), zero CPU once settled
+    let raw_t = app
+        .convert_wheel_opened_at
+        .map(|t| (t.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let ease = 1.0 - (1.0 - raw_t).powi(3);
+    if raw_t < 1.0 {
+        ctx.request_repaint();
+    }
+
+    let back_face = app.convert_wheel_back;
+    let items: Vec<(&'static str, &'static str, &'static str)> = if back_face {
+        vec![
+            ("zip", "ZIP", "pack"),
+            ("__quicklook__", "Quick Look", "space"),
+            ("__copy__", "Copy path", "clipboard"),
+            ("__reveal__", "Reveal", "explorer"),
+        ]
+    } else {
+        crate::convert::targets_for_files(&app.convert_files)
+            .into_iter()
+            .take(10)
+            .map(|fmt| {
+                let (title, sub) = slice_display_label(fmt);
+                (fmt, title, sub)
+            })
+            .collect()
+    };
+    let n = items.len();
     if n == 0 {
         return;
     }
+
     let screen = ctx.screen_rect();
-    let outer_r = 128.0_f32;
-    let inner_r = 46.0_f32;
+    let outer_r = 148.0_f32 * (0.72 + 0.28 * ease);
+    let inner_r = 62.0_f32 * (0.72 + 0.28 * ease);
     let center = Pos2::new(
         app.convert_wheel_center
             .x
-            .clamp(screen.left() + outer_r + 14.0, screen.right() - outer_r - 14.0),
+            .clamp(screen.left() + 162.0, screen.right() - 162.0),
         app.convert_wheel_center
             .y
-            .clamp(screen.top() + outer_r + 14.0, screen.bottom() - outer_r - 14.0),
+            .clamp(screen.top() + 162.0, screen.bottom() - 162.0),
     );
     let tau = std::f32::consts::TAU;
     let half_pi = std::f32::consts::FRAC_PI_2;
+    let step = tau / (n as f32);
+
+    let file_ext = app.convert_files[0]
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "FILE".to_string());
+    let hub_header = format!("{} × {file_ext}", app.convert_files.len());
+
+    let alpha_u8 = |a: f32| -> u8 { (a * ease).clamp(0.0, 255.0) as u8 };
 
     let mut pick: Option<&'static str> = None;
+    let mut flip_face = false;
     let mut dismiss = false;
 
     egui::Area::new(egui::Id::new("litefiles_convert_wheel"))
@@ -2868,16 +3009,24 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(110));
+
+            // Soft translucent scrim (keeps underlying files readable, just like Filee)
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(8, 12, 20, alpha_u8(92.0)),
+            );
 
             let ptr = ui.input(|i| i.pointer.hover_pos());
             let released = ui.input(|i| i.pointer.any_released());
             let clicked = resp.clicked();
 
+            let dist_from_center = ptr.map(|p| (p - center).length());
+            let hover_center = dist_from_center.map_or(false, |d| d < inner_r);
             let hovered_idx = ptr.and_then(|p| {
                 let d = p - center;
                 let dist = d.length();
-                if dist >= inner_r && dist <= outer_r + 14.0 {
+                if dist >= inner_r && dist <= outer_r + 18.0 {
                     let mut angle = d.y.atan2(d.x) + half_pi;
                     if angle < 0.0 {
                         angle += tau;
@@ -2888,55 +3037,179 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
                 }
             });
 
-            painter.circle_filled(center, outer_r, Color32::from_rgba_unmultiplied(28, 32, 42, 248));
-            painter.circle_stroke(center, outer_r, Stroke::new(1.5_f32, ACCENT.linear_multiply(0.6)));
+            // Subtle frosted outer ring shadow
+            painter.circle_filled(
+                center,
+                outer_r + 3.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, alpha_u8(65.0)),
+            );
 
-            let step = tau / (n as f32);
-            for (i, fmt) in targets.iter().enumerate() {
-                let start_a = -half_pi + step * (i as f32);
-                let mid_a = start_a + step * 0.5;
+            // Draw individual curved donut wedges with smooth animated hover glow
+            let gap = 0.018_f32;
+            for (i, (_id, title, subtitle)) in items.iter().enumerate() {
                 let is_hover = hovered_idx == Some(i);
-
-                let p_in = center + Vec2::new(start_a.cos(), start_a.sin()) * inner_r;
-                let p_out = center + Vec2::new(start_a.cos(), start_a.sin()) * outer_r;
-                painter.line_segment([p_in, p_out], Stroke::new(1.0_f32, BORDER));
-
-                let lbl_pos = center + Vec2::new(mid_a.cos(), mid_a.sin()) * ((inner_r + outer_r) * 0.5);
-                if is_hover {
-                    painter.circle_filled(lbl_pos, 26.0, ACCENT);
-                }
-                painter.text(
-                    lbl_pos,
-                    Align2::CENTER_CENTER,
-                    fmt.to_ascii_uppercase(),
-                    FontId::proportional(12.5),
-                    if is_hover { Color32::from_rgb(10, 15, 25) } else { TEXT_PRIMARY },
+                let h = ctx.animate_bool_with_time(
+                    egui::Id::new(("wheel_slice", i, back_face)),
+                    is_hover,
+                    0.09,
                 );
+
+                let a0 = -half_pi + step * (i as f32) + gap;
+                let a1 = -half_pi + step * ((i + 1) as f32) - gap;
+                let mid_a = (a0 + a1) * 0.5;
+                let r_out = outer_r + 5.0 * h;
+
+                let base_fill = Color32::from_rgba_unmultiplied(
+                    (28.0 + 38.0 * h) as u8,
+                    (36.0 + 78.0 * h) as u8,
+                    (48.0 + 132.0 * h) as u8,
+                    alpha_u8(205.0 + 38.0 * h),
+                );
+                let div_stroke = Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(26.0 + 40.0 * h)),
+                );
+                draw_donut_wedge(&painter, center, inner_r + 2.0, r_out, a0, a1, base_fill, div_stroke);
+
+                let lbl_pos = center + Vec2::new(mid_a.cos(), mid_a.sin()) * ((inner_r + r_out) * 0.5);
+                let text_col = Color32::from_rgba_unmultiplied(245, 248, 255, alpha_u8(255.0));
+                if subtitle.is_empty() {
+                    painter.text(
+                        lbl_pos,
+                        Align2::CENTER_CENTER,
+                        *title,
+                        FontId::proportional(13.0 + 1.0 * h),
+                        text_col,
+                    );
+                } else {
+                    painter.text(
+                        lbl_pos - Vec2::new(0.0, 6.0),
+                        Align2::CENTER_CENTER,
+                        *title,
+                        FontId::proportional(12.5 + 0.8 * h),
+                        text_col,
+                    );
+                    painter.text(
+                        lbl_pos + Vec2::new(0.0, 8.0),
+                        Align2::CENTER_CENTER,
+                        *subtitle,
+                        FontId::proportional(9.5),
+                        Color32::from_rgba_unmultiplied(165, 195, 225, alpha_u8(220.0)),
+                    );
+                }
             }
 
-            painter.circle_filled(center, inner_r, BG_WINDOW);
-            painter.circle_stroke(center, inner_r, Stroke::new(1.2_f32, ACCENT.linear_multiply(0.6)));
-            painter.text(
+            // Outer & inner hairline glass rings
+            painter.circle_stroke(
                 center,
+                outer_r,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(48.0))),
+            );
+            painter.circle_filled(
+                center,
+                inner_r,
+                Color32::from_rgba_unmultiplied(18, 22, 30, alpha_u8(228.0)),
+            );
+            painter.circle_stroke(
+                center,
+                inner_r,
+                Stroke::new(
+                    1.2_f32,
+                    if hover_center {
+                        Color32::from_rgba_unmultiplied(245, 158, 122, alpha_u8(190.0))
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(42.0))
+                    },
+                ),
+            );
+
+            // Filee-style center hub text: "1 × PDF" / "Drop here to cancel" / "↻ Tab back"
+            painter.text(
+                center - Vec2::new(0.0, 18.0),
                 Align2::CENTER_CENTER,
-                "Convert\n(Esc)",
-                FontId::proportional(11.0),
-                TEXT_PRIMARY,
+                hub_header,
+                FontId::proportional(13.5),
+                Color32::from_rgba_unmultiplied(245, 248, 255, alpha_u8(255.0)),
+            );
+            let cancel_col = if hover_center {
+                Color32::from_rgba_unmultiplied(251, 146, 108, alpha_u8(255.0))
+            } else {
+                Color32::from_rgba_unmultiplied(238, 158, 126, alpha_u8(220.0))
+            };
+            painter.text(
+                center - Vec2::new(0.0, 1.0),
+                Align2::CENTER_CENTER,
+                "Drop here to",
+                FontId::proportional(10.5),
+                cancel_col,
+            );
+            painter.text(
+                center + Vec2::new(0.0, 12.0),
+                Align2::CENTER_CENTER,
+                "cancel",
+                FontId::proportional(10.5),
+                cancel_col,
+            );
+            painter.text(
+                center + Vec2::new(0.0, 30.0),
+                Align2::CENTER_CENTER,
+                if back_face { "Tab formats" } else { "Tab back" },
+                FontId::proportional(10.0),
+                Color32::from_rgba_unmultiplied(156, 170, 190, alpha_u8(215.0)),
             );
 
             if clicked || released {
                 if let Some(i) = hovered_idx {
-                    pick = Some(targets[i]);
+                    pick = Some(items[i].0);
+                } else if hover_center && clicked {
+                    // Clicking center cancels cleanly (clicking lower hint flips face)
+                    if let Some(p) = ptr {
+                        if p.y > center.y + 20.0 {
+                            flip_face = true;
+                        } else {
+                            dismiss = true;
+                        }
+                    } else {
+                        dismiss = true;
+                    }
                 } else if clicked {
                     dismiss = true;
                 }
             }
         });
 
-    if let Some(fmt) = pick {
-        app.start_convert_wheel(fmt, ctx);
+    if flip_face {
+        app.convert_wheel_back = !app.convert_wheel_back;
+    } else if let Some(action) = pick {
+        match action {
+            "__quicklook__" => {
+                app.convert_wheel_open = false;
+                app.convert_wheel_opened_at = None;
+                app.quicklook_open = true;
+                app.request_preview_if_enabled();
+            }
+            "__copy__" => {
+                if let Some(p) = app.convert_files.first() {
+                    ctx.copy_text(p.to_string_lossy().into_owned());
+                    app.set_status("Copied path", false);
+                }
+                app.convert_wheel_open = false;
+                app.convert_wheel_opened_at = None;
+            }
+            "__reveal__" => {
+                if let Some(p) = app.convert_files.first() {
+                    crate::win_shell::reveal_in_explorer(p);
+                }
+                app.convert_wheel_open = false;
+                app.convert_wheel_opened_at = None;
+            }
+            fmt => {
+                app.start_convert_wheel(fmt, ctx);
+            }
+        }
     } else if dismiss {
         app.convert_wheel_open = false;
+        app.convert_wheel_opened_at = None;
     }
 }
 
