@@ -223,8 +223,9 @@ impl eframe::App for App {
         // keeping CPU at ~0% both when idle and while waiting on PDF/preview renders.
         if dirty || self.dragging.is_some() {
             ctx.request_repaint();
-        } else if self.status.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if let Some((_, expires, _)) = &self.status {
+            let rem = expires.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
         }
     }
 }
@@ -867,9 +868,7 @@ fn draw_quick_icon(painter: &Painter, rect: Rect, icon: QuickIcon) {
 fn sidebar_row(ui: &mut egui::Ui, item: &QuickItem, selected: bool, can_drop: bool) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
     let drop_hover = can_drop && resp.hovered();
-    let bg = if drop_hover {
-        BG_SELECTED
-    } else if selected {
+    let bg = if drop_hover || selected {
         BG_SELECTED
     } else if resp.hovered() {
         BG_HOVER
@@ -1285,9 +1284,7 @@ fn render_pane(app: &mut App, ui: &mut egui::Ui, pane_idx: usize) {
                                     && resp.hovered()
                                     && dragging.as_ref().map_or(false, |s| s != &entry.path);
                                 if ui.is_rect_visible(rect) {
-                                    let bg = if drop_hover {
-                                        BG_SELECTED
-                                    } else if selected {
+                                    let bg = if drop_hover || selected {
                                         BG_SELECTED
                                     } else if resp.hovered() {
                                         BG_HOVER

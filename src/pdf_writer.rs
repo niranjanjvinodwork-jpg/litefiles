@@ -114,3 +114,49 @@ pub fn write_images_pdf(out_path: &Path, pages: &[PdfPageImage], a4: bool) -> io
     file.write_all(&buf)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn writes_valid_multipage_a4_pdf() {
+        let dir = std::env::temp_dir().join("litefiles_pdf_test");
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("multi.pdf");
+        let pages = vec![
+            PdfPageImage {
+                width: 800,
+                height: 600,
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+            PdfPageImage {
+                width: 600,
+                height: 800,
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        ];
+        write_images_pdf(&out, &pages, true).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(text.contains("/Count 2"));
+        assert!(text.contains("841.89 595.28")); // landscape A4
+        assert!(text.contains("595.28 841.89")); // portrait A4
+        assert!(text.contains("%%EOF"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_empty_pdf_without_panicking() {
+        let dir = std::env::temp_dir().join("litefiles_pdf_empty_test");
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("empty.pdf");
+        write_images_pdf(&out, &[], false).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(String::from_utf8_lossy(&bytes).contains("/Count 0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

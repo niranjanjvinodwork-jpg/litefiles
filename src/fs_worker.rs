@@ -171,27 +171,23 @@ pub struct FsWorker {
     tx_preview: Sender<WorkerRequest>,
     tx_pdf: Sender<WorkerRequest>,
     rx: Receiver<WorkerResponse>,
-    wake_ctx: Arc<std::sync::Mutex<Option<eframe::egui::Context>>>,
+    wake_ctx: Arc<std::sync::OnceLock<eframe::egui::Context>>,
     pub dir_gen: [Arc<AtomicU64>; 2],
     pub preview_gen: Arc<AtomicU64>,
     pub pdf_gen: Arc<AtomicU64>,
     pub search_gen: Arc<AtomicU64>,
 }
 
-fn wake_ui(slot: &Arc<std::sync::Mutex<Option<eframe::egui::Context>>>) {
-    if let Ok(guard) = slot.lock() {
-        if let Some(ref ctx) = *guard {
-            ctx.request_repaint();
-        }
+fn wake_ui(slot: &Arc<std::sync::OnceLock<eframe::egui::Context>>) {
+    if let Some(ctx) = slot.get() {
+        ctx.request_repaint();
     }
 }
 
 impl FsWorker {
     pub fn set_wake_ctx(&self, ctx: &eframe::egui::Context) {
-        if let Ok(mut guard) = self.wake_ctx.lock() {
-            if guard.is_none() {
-                *guard = Some(ctx.clone());
-            }
+        if self.wake_ctx.get().is_none() {
+            let _ = self.wake_ctx.set(ctx.clone());
         }
     }
 
@@ -201,7 +197,7 @@ impl FsWorker {
         let (pdf_tx, pdf_rx) = mpsc::channel::<WorkerRequest>();
         let (res_tx, res_rx) = mpsc::channel::<WorkerResponse>();
 
-        let wake_ctx = Arc::new(std::sync::Mutex::new(None));
+        let wake_ctx = Arc::new(std::sync::OnceLock::new());
         let dir_gen = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
         let preview_gen = Arc::new(AtomicU64::new(0));
         let pdf_gen = Arc::new(AtomicU64::new(0));

@@ -92,8 +92,18 @@ fn check_updates_blocking() -> UpdateStatus {
     UpdateStatus::UpToDate(format!("Running v{}", env!("CARGO_PKG_VERSION")))
 }
 
+fn is_safe_https_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && !url
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '\r' | '\n' | '%'))
+}
+
 /// Open a URL safely in the user's default browser without spawning a visible console.
 pub fn open_url(url: &str) {
+    if !is_safe_https_url(url) {
+        return;
+    }
     #[cfg(windows)]
     {
         let _ = crate::engines::silent_command(Path::new("cmd"))
@@ -103,5 +113,20 @@ pub fn open_url(url: &str) {
     #[cfg(not(windows))]
     {
         let _ = url;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_blocks_injection() {
+        assert!(is_safe_https_url(
+            "https://github.com/niranjanjvinodwork-jpg/litefiles/releases"
+        ));
+        assert!(!is_safe_https_url("http://example.com"));
+        assert!(!is_safe_https_url("https://example.com & calc.exe"));
+        assert!(!is_safe_https_url("https://example.com\"|whoami"));
     }
 }

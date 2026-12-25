@@ -341,12 +341,24 @@ mod imp {
         results
     }
 
-    /// Simple FNV-1a 64-bit hash for stable, collision-resistant temp cache filenames.
+    /// Simple FNV-1a 64-bit hash incorporating path, file size, and modified time
+    /// so overwritten/re-converted PDFs never serve stale cached previews.
     fn hash_path(path: &Path) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in path.to_string_lossy().as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for b in bytes {
+                *h ^= u64::from(*b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&mut h, path.to_string_lossy().as_bytes());
+        if let Ok(meta) = std::fs::metadata(path) {
+            feed(&mut h, &meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+            {
+                feed(&mut h, &dur.as_nanos().to_le_bytes());
+            }
         }
         h
     }
@@ -765,17 +777,18 @@ while ($true) {
         let mut guard = mtx
             .lock()
             .map_err(|_| "Preview daemon lock poisoned".to_string())?;
-        if guard.is_none() {
-            *guard = Some(PreviewDaemon::start()?);
-        }
-        let res = guard.as_mut().unwrap().request(cmd);
+        let daemon = match guard.as_mut() {
+            Some(d) => d,
+            None => guard.insert(PreviewDaemon::start()?),
+        };
+        let res = daemon.request(cmd);
         if res.is_err() {
             // Restart cleanly once on crash/EOF
             if let Some(mut d) = guard.take() {
                 let _ = d.child.kill();
             }
-            *guard = Some(PreviewDaemon::start()?);
-            return guard.as_mut().unwrap().request(cmd);
+            let daemon = guard.insert(PreviewDaemon::start()?);
+            return daemon.request(cmd);
         }
         res
     }
