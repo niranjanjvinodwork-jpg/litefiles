@@ -230,6 +230,10 @@ pub fn convert_one(
         // 2. Built-in Image → PDF
         (FileCategory::Image, "pdf") => merge_images_to_pdf(&[input.to_path_buf()], &out_path, preset)
             .map(|_| "Converted image to PDF".to_string()),
+        // 2b. Built-in Windows 11 PDF → Image (via WinRT Windows.Data.Pdf, zero extra installs!)
+        (FileCategory::Pdf, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff") => {
+            convert_pdf_to_image(input, &out_path, &fmt, preset)
+        }
         // 3. Built-in Subtitles: SRT ↔ VTT
         (FileCategory::Subtitle, "vtt") if in_ext == "srt" => convert_srt_to_vtt(input, &out_path),
         (FileCategory::Subtitle, "srt") if in_ext == "vtt" => convert_vtt_to_srt(input, &out_path),
@@ -341,6 +345,45 @@ fn merge_images_to_pdf(inputs: &[PathBuf], out_path: &Path, preset: &ConvertPres
         });
     }
     write_images_pdf(out_path, &pages, preset.pdf_a4).map_err(|e| e.to_string())
+}
+
+fn convert_pdf_to_image(
+    input: &Path,
+    out_path: &Path,
+    fmt: &str,
+    preset: &ConvertPreset,
+) -> Result<String, String> {
+    let target_w = preset.max_dim.unwrap_or(1440);
+    let (_total, w, h, rgba) = crate::win_shell::render_pdf_page(input, 0, target_w)?;
+    let img_buf = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+        .ok_or_else(|| "Failed to construct image buffer from PDF page".to_string())?;
+    let mut img = image::DynamicImage::ImageRgba8(img_buf);
+    if preset.grayscale {
+        img = img.grayscale();
+    }
+    match fmt {
+        "jpg" | "jpeg" => {
+            let rgb = img.to_rgb8();
+            let mut file = fs::File::create(out_path).map_err(|e| e.to_string())?;
+            let mut enc =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, preset.quality);
+            enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+        }
+        "png" => img
+            .save_with_format(out_path, ImageFormat::Png)
+            .map_err(|e| e.to_string())?,
+        "webp" => img
+            .save_with_format(out_path, ImageFormat::WebP)
+            .map_err(|e| e.to_string())?,
+        "bmp" => img
+            .save_with_format(out_path, ImageFormat::Bmp)
+            .map_err(|e| e.to_string())?,
+        "tif" | "tiff" => img
+            .save_with_format(out_path, ImageFormat::Tiff)
+            .map_err(|e| e.to_string())?,
+        other => return Err(format!("Unsupported image output: .{other}")),
+    }
+    Ok(format!("Converted PDF page 1 → .{}", fmt.to_ascii_uppercase()))
 }
 
 fn convert_srt_to_vtt(input: &Path, out_path: &Path) -> Result<String, String> {

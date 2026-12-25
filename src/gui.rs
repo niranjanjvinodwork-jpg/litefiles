@@ -175,6 +175,7 @@ impl eframe::App for App {
         render_quicklook_modal(self, ctx);
         render_settings_modal(self, ctx);
         render_convert_wheel(self, ctx);
+        render_convert_progress(self, ctx);
         render_properties_modal(self, ctx);
         render_palette_modal(self, ctx);
         render_search_modal(self, ctx);
@@ -2916,25 +2917,55 @@ fn draw_donut_wedge(
     a0: f32,
     a1: f32,
     fill: Color32,
-    stroke: Stroke,
+    border: Stroke,
 ) {
-    let segs = 14usize;
-    let mut pts = Vec::with_capacity((segs + 1) * 2);
+    let segs = 18usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices((segs + 1) * 2);
+    mesh.indices.reserve(segs * 6);
+
+    let mut outline = Vec::with_capacity((segs + 1) * 2);
     for s in 0..=segs {
         let t = (s as f32) / (segs as f32);
         let a = a0 + (a1 - a0) * t;
-        pts.push(center + Vec2::new(a.cos(), a.sin()) * r_out);
+        let dir = Vec2::new(a.cos(), a.sin());
+        let p_out = center + dir * r_out;
+        let p_in = center + dir * r_in;
+        mesh.colored_vertex(p_out, fill);
+        mesh.colored_vertex(p_in, fill);
+        outline.push(p_out);
     }
     for s in (0..=segs).rev() {
         let t = (s as f32) / (segs as f32);
         let a = a0 + (a1 - a0) * t;
-        pts.push(center + Vec2::new(a.cos(), a.sin()) * r_in);
+        outline.push(center + Vec2::new(a.cos(), a.sin()) * r_in);
     }
-    painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
-    // Hairline divider rays for clean glass wedge separation
-    let p_in0 = center + Vec2::new(a0.cos(), a0.sin()) * r_in;
-    let p_out0 = center + Vec2::new(a0.cos(), a0.sin()) * r_out;
-    painter.line_segment([p_in0, p_out0], stroke);
+    for s in 0..(segs as u32) {
+        let base = s * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    // Crisp 4-sided hairline border around every frosted petal slice
+    painter.add(egui::Shape::closed_line(outline, border));
+}
+
+fn draw_arc_stroke(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    stroke: Stroke,
+) {
+    let segs = 28usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for s in 0..=segs {
+        let t = (s as f32) / (segs as f32);
+        let a = start_angle + (end_angle - start_angle) * t;
+        pts.push(center + Vec2::new(a.cos(), a.sin()) * radius);
+    }
+    painter.add(egui::Shape::line(pts, stroke));
 }
 
 fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
@@ -2942,12 +2973,16 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
-    // Smooth ease-out cubic open animation (150ms), zero CPU once settled
+    // Smooth ease-out-back entrance animation (180ms), zero CPU once settled
     let raw_t = app
         .convert_wheel_opened_at
-        .map(|t| (t.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0))
+        .map(|t| (t.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0))
         .unwrap_or(1.0);
-    let ease = 1.0 - (1.0 - raw_t).powi(3);
+    let ease_alpha = 1.0 - (1.0 - raw_t).powi(3);
+    let c1 = 1.35_f32;
+    let c3 = c1 + 1.0;
+    let u = raw_t - 1.0;
+    let ease_scale = (1.0 + c3 * u.powi(3) + c1 * u.powi(2)).clamp(0.75, 1.04);
     if raw_t < 1.0 {
         ctx.request_repaint();
     }
@@ -2955,7 +2990,7 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
     let back_face = app.convert_wheel_back;
     let items: Vec<(&'static str, &'static str, &'static str)> = if back_face {
         vec![
-            ("zip", "ZIP", "pack"),
+            ("zip", "ZIP", "archive"),
             ("__quicklook__", "Quick Look", "space"),
             ("__copy__", "Copy path", "clipboard"),
             ("__reveal__", "Reveal", "explorer"),
@@ -2976,15 +3011,27 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
     }
 
     let screen = ctx.screen_rect();
-    let outer_r = 148.0_f32 * (0.72 + 0.28 * ease);
-    let inner_r = 62.0_f32 * (0.72 + 0.28 * ease);
+    let base_outer = 166.0_f32;
+    let base_inner = 66.0_f32;
+    let scale = 0.78 + 0.22 * ease_scale;
+    let outer_r = base_outer * scale;
+    let inner_r = base_inner * scale;
+    let pad = base_outer + 28.0;
     let center = Pos2::new(
-        app.convert_wheel_center
-            .x
-            .clamp(screen.left() + 162.0, screen.right() - 162.0),
-        app.convert_wheel_center
-            .y
-            .clamp(screen.top() + 162.0, screen.bottom() - 162.0),
+        if screen.width() > pad * 2.0 {
+            app.convert_wheel_center
+                .x
+                .clamp(screen.left() + pad, screen.right() - pad)
+        } else {
+            screen.center().x
+        },
+        if screen.height() > pad * 2.0 {
+            app.convert_wheel_center
+                .y
+                .clamp(screen.top() + pad, screen.bottom() - pad)
+        } else {
+            screen.center().y
+        },
     );
     let tau = std::f32::consts::TAU;
     let half_pi = std::f32::consts::FRAC_PI_2;
@@ -2997,7 +3044,7 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
         .unwrap_or_else(|| "FILE".to_string());
     let hub_header = format!("{} × {file_ext}", app.convert_files.len());
 
-    let alpha_u8 = |a: f32| -> u8 { (a * ease).clamp(0.0, 255.0) as u8 };
+    let alpha_u8 = |a: f32| -> u8 { (a * ease_alpha).clamp(0.0, 255.0) as u8 };
 
     let mut pick: Option<&'static str> = None;
     let mut flip_face = false;
@@ -3010,11 +3057,11 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             let painter = ui.painter_at(rect);
 
-            // Soft translucent scrim (keeps underlying files readable, just like Filee)
+            // Light scrim so files behind remain faintly visible (Filee frosted glass look)
             painter.rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(8, 12, 20, alpha_u8(92.0)),
+                Color32::from_rgba_unmultiplied(10, 14, 22, alpha_u8(62.0)),
             );
 
             let ptr = ui.input(|i| i.pointer.hover_pos());
@@ -3037,78 +3084,79 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
                 }
             });
 
-            // Subtle frosted outer ring shadow
+            // Soft ambient shadow halo behind the donut
             painter.circle_filled(
-                center,
-                outer_r + 3.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, alpha_u8(65.0)),
+                center + Vec2::new(0.0, 6.0),
+                outer_r + 10.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, alpha_u8(52.0)),
             );
 
-            // Draw individual curved donut wedges with smooth animated hover glow
-            let gap = 0.018_f32;
+            // Individual inset frosted slate petals with 4-sided soft blue-gray hairline border
+            let gap = 0.022_f32;
             for (i, (_id, title, subtitle)) in items.iter().enumerate() {
                 let is_hover = hovered_idx == Some(i);
                 let h = ctx.animate_bool_with_time(
                     egui::Id::new(("wheel_slice", i, back_face)),
                     is_hover,
-                    0.09,
+                    0.10,
                 );
 
                 let a0 = -half_pi + step * (i as f32) + gap;
                 let a1 = -half_pi + step * ((i + 1) as f32) - gap;
                 let mid_a = (a0 + a1) * 0.5;
+                let r_in = inner_r + 4.0;
                 let r_out = outer_r + 5.0 * h;
 
-                let base_fill = Color32::from_rgba_unmultiplied(
-                    (28.0 + 38.0 * h) as u8,
-                    (36.0 + 78.0 * h) as u8,
-                    (48.0 + 132.0 * h) as u8,
-                    alpha_u8(205.0 + 38.0 * h),
+                let petal_fill = Color32::from_rgba_unmultiplied(
+                    (36.0 + 36.0 * h) as u8,
+                    (42.0 + 78.0 * h) as u8,
+                    (54.0 + 128.0 * h) as u8,
+                    alpha_u8(158.0 + 62.0 * h),
                 );
-                let div_stroke = Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(26.0 + 40.0 * h)),
+                let petal_border = Stroke::new(
+                    1.0 + 0.4 * h,
+                    Color32::from_rgba_unmultiplied(
+                        (155.0 + 70.0 * h) as u8,
+                        (195.0 + 48.0 * h) as u8,
+                        255,
+                        alpha_u8(62.0 + 118.0 * h),
+                    ),
                 );
-                draw_donut_wedge(&painter, center, inner_r + 2.0, r_out, a0, a1, base_fill, div_stroke);
+                draw_donut_wedge(&painter, center, r_in, r_out, a0, a1, petal_fill, petal_border);
 
-                let lbl_pos = center + Vec2::new(mid_a.cos(), mid_a.sin()) * ((inner_r + r_out) * 0.5);
+                let lbl_pos = center + Vec2::new(mid_a.cos(), mid_a.sin()) * ((r_in + r_out) * 0.5);
                 let text_col = Color32::from_rgba_unmultiplied(245, 248, 255, alpha_u8(255.0));
                 if subtitle.is_empty() {
                     painter.text(
                         lbl_pos,
                         Align2::CENTER_CENTER,
                         *title,
-                        FontId::proportional(13.0 + 1.0 * h),
+                        FontId::proportional(13.5 + 0.8 * h),
                         text_col,
                     );
                 } else {
                     painter.text(
-                        lbl_pos - Vec2::new(0.0, 6.0),
+                        lbl_pos - Vec2::new(0.0, 6.5),
                         Align2::CENTER_CENTER,
                         *title,
-                        FontId::proportional(12.5 + 0.8 * h),
+                        FontId::proportional(13.0 + 0.7 * h),
                         text_col,
                     );
                     painter.text(
-                        lbl_pos + Vec2::new(0.0, 8.0),
+                        lbl_pos + Vec2::new(0.0, 8.5),
                         Align2::CENTER_CENTER,
                         *subtitle,
-                        FontId::proportional(9.5),
-                        Color32::from_rgba_unmultiplied(165, 195, 225, alpha_u8(220.0)),
+                        FontId::proportional(10.0),
+                        Color32::from_rgba_unmultiplied(175, 205, 238, alpha_u8(225.0)),
                     );
                 }
             }
 
-            // Outer & inner hairline glass rings
-            painter.circle_stroke(
-                center,
-                outer_r,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(48.0))),
-            );
+            // Neutral dark frosted glass center hub (matches Filee screenshot)
             painter.circle_filled(
                 center,
                 inner_r,
-                Color32::from_rgba_unmultiplied(18, 22, 30, alpha_u8(228.0)),
+                Color32::from_rgba_unmultiplied(58, 62, 70, alpha_u8(222.0)),
             );
             painter.circle_stroke(
                 center,
@@ -3116,55 +3164,63 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
                 Stroke::new(
                     1.2_f32,
                     if hover_center {
-                        Color32::from_rgba_unmultiplied(245, 158, 122, alpha_u8(190.0))
+                        Color32::from_rgba_unmultiplied(245, 152, 114, alpha_u8(205.0))
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8(42.0))
+                        Color32::from_rgba_unmultiplied(200, 212, 230, alpha_u8(64.0))
                     },
                 ),
             );
 
-            // Filee-style center hub text: "1 × PDF" / "Drop here to cancel" / "↻ Tab back"
+            // Small coral forbidden-circle badge near top-right of hub header
+            let badge_c = center + Vec2::new(10.0, -40.0);
+            let badge_col = Color32::from_rgba_unmultiplied(244, 146, 102, alpha_u8(240.0));
+            painter.circle_stroke(badge_c, 6.5, Stroke::new(1.5_f32, badge_col));
+            painter.line_segment(
+                [badge_c + Vec2::new(-4.0, -4.0), badge_c + Vec2::new(4.0, 4.0)],
+                Stroke::new(1.5_f32, badge_col),
+            );
+
+            // Filee center hub text: "1 × PDF" / "Drop here to cancel" / "↻ Tab back"
             painter.text(
                 center - Vec2::new(0.0, 18.0),
                 Align2::CENTER_CENTER,
                 hub_header,
-                FontId::proportional(13.5),
-                Color32::from_rgba_unmultiplied(245, 248, 255, alpha_u8(255.0)),
+                FontId::proportional(14.5),
+                Color32::from_rgba_unmultiplied(248, 250, 255, alpha_u8(255.0)),
             );
             let cancel_col = if hover_center {
-                Color32::from_rgba_unmultiplied(251, 146, 108, alpha_u8(255.0))
+                Color32::from_rgba_unmultiplied(255, 160, 118, alpha_u8(255.0))
             } else {
-                Color32::from_rgba_unmultiplied(238, 158, 126, alpha_u8(220.0))
+                Color32::from_rgba_unmultiplied(242, 156, 118, alpha_u8(232.0))
             };
             painter.text(
-                center - Vec2::new(0.0, 1.0),
+                center - Vec2::new(0.0, 0.5),
                 Align2::CENTER_CENTER,
                 "Drop here to",
-                FontId::proportional(10.5),
+                FontId::proportional(11.0),
                 cancel_col,
             );
             painter.text(
-                center + Vec2::new(0.0, 12.0),
+                center + Vec2::new(0.0, 13.0),
                 Align2::CENTER_CENTER,
                 "cancel",
-                FontId::proportional(10.5),
+                FontId::proportional(11.0),
                 cancel_col,
             );
             painter.text(
-                center + Vec2::new(0.0, 30.0),
+                center + Vec2::new(0.0, 33.0),
                 Align2::CENTER_CENTER,
-                if back_face { "Tab formats" } else { "Tab back" },
-                FontId::proportional(10.0),
-                Color32::from_rgba_unmultiplied(156, 170, 190, alpha_u8(215.0)),
+                if back_face { "↻ Tab formats" } else { "↻ Tab back" },
+                FontId::proportional(10.5),
+                Color32::from_rgba_unmultiplied(192, 204, 222, alpha_u8(220.0)),
             );
 
             if clicked || released {
                 if let Some(i) = hovered_idx {
                     pick = Some(items[i].0);
                 } else if hover_center && clicked {
-                    // Clicking center cancels cleanly (clicking lower hint flips face)
                     if let Some(p) = ptr {
-                        if p.y > center.y + 20.0 {
+                        if p.y > center.y + 22.0 {
                             flip_face = true;
                         } else {
                             dismiss = true;
@@ -3211,6 +3267,122 @@ fn render_convert_wheel(app: &mut App, ctx: &egui::Context) {
         app.convert_wheel_open = false;
         app.convert_wheel_opened_at = None;
     }
+}
+
+fn render_convert_progress(app: &mut App, ctx: &egui::Context) {
+    let active_started = app.convert_started_at;
+    let done_state = app.convert_done_until.clone();
+
+    if let Some((until, _, _)) = &done_state {
+        if std::time::Instant::now() >= *until && active_started.is_none() {
+            app.convert_done_until = None;
+            return;
+        }
+    }
+    if active_started.is_none() && done_state.is_none() {
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let center = screen.center();
+    let radius = 44.0_f32;
+    let card_r = 66.0_f32;
+
+    egui::Area::new(egui::Id::new("litefiles_convert_progress"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(Pos2::new(center.x - card_r - 20.0, center.y - card_r - 20.0))
+        .show(ctx, |ui| {
+            let size = Vec2::splat((card_r + 20.0) * 2.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter_at(rect);
+            let c = rect.center();
+
+            // Frosted circular glass pill backdrop
+            painter.circle_filled(
+                c + Vec2::new(0.0, 4.0),
+                card_r + 3.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+            );
+            painter.circle_filled(
+                c,
+                card_r,
+                Color32::from_rgba_unmultiplied(32, 38, 48, 224),
+            );
+            painter.circle_stroke(
+                c,
+                card_r,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(155, 195, 255, 72)),
+            );
+
+            // Track ring
+            painter.circle_stroke(
+                c,
+                radius,
+                Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            );
+
+            if let Some(started) = active_started {
+                let elapsed = started.elapsed().as_secs_f32();
+                let start_a = elapsed * 4.6 - std::f32::consts::FRAC_PI_2;
+                let sweep = 1.65 + 0.55 * (elapsed * 2.4).sin();
+                draw_arc_stroke(
+                    &painter,
+                    c,
+                    radius,
+                    start_a,
+                    start_a + sweep,
+                    Stroke::new(4.5_f32, Color32::from_rgb(96, 178, 255)),
+                );
+                let label = if app.convert_target_label.is_empty() {
+                    "Converting…".to_string()
+                } else {
+                    format!("→ {}", app.convert_target_label)
+                };
+                painter.text(
+                    c - Vec2::new(0.0, 4.0),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(13.5),
+                    Color32::from_rgb(245, 248, 255),
+                );
+                painter.text(
+                    c + Vec2::new(0.0, 14.0),
+                    Align2::CENTER_CENTER,
+                    "converting",
+                    FontId::proportional(9.5),
+                    Color32::from_rgb(165, 192, 225),
+                );
+                ctx.request_repaint_after(std::time::Duration::from_millis(24));
+            } else if let Some((until, ok, _)) = &done_state {
+                let rem = until
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs_f32();
+                let ring_col = if *ok {
+                    Color32::from_rgb(72, 210, 132)
+                } else {
+                    Color32::from_rgb(242, 118, 96)
+                };
+                painter.circle_stroke(c, radius, Stroke::new(4.5_f32, ring_col));
+                painter.text(
+                    c - Vec2::new(0.0, 5.0),
+                    Align2::CENTER_CENTER,
+                    if *ok { "✓" } else { "!" },
+                    FontId::proportional(24.0),
+                    ring_col,
+                );
+                painter.text(
+                    c + Vec2::new(0.0, 16.0),
+                    Align2::CENTER_CENTER,
+                    if *ok { "Done" } else { "Failed" },
+                    FontId::proportional(10.5),
+                    Color32::from_rgb(235, 240, 248),
+                );
+                if rem > 0.0 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            }
+        });
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {

@@ -295,6 +295,10 @@ pub struct App {
     pub convert_wheel_center: eframe::egui::Pos2,
     pub convert_files: Vec<PathBuf>,
     pub convert_rx: Option<std::sync::mpsc::Receiver<Vec<crate::convert::ConvertResult>>>,
+    pub convert_target_label: String,
+    pub convert_started_at: Option<Instant>,
+    pub convert_done_until: Option<(Instant, bool, String)>,
+    pub pending_select_path: Option<PathBuf>,
     pub ctrl_down_prev: bool,
     pub ctrl_used_combo: bool,
     pub search: SearchState,
@@ -542,6 +546,10 @@ impl App {
             convert_wheel_center: eframe::egui::Pos2::new(500.0, 340.0),
             convert_files: Vec::new(),
             convert_rx: None,
+            convert_target_label: String::new(),
+            convert_started_at: None,
+            convert_done_until: None,
+            pending_select_path: None,
             ctrl_down_prev: false,
             ctrl_used_combo: false,
             search: SearchState::default(),
@@ -598,6 +606,10 @@ impl App {
             convert_wheel_center: eframe::egui::Pos2::new(450.0, 310.0),
             convert_files: Vec::new(),
             convert_rx: None,
+            convert_target_label: String::new(),
+            convert_started_at: None,
+            convert_done_until: None,
+            pending_select_path: None,
             ctrl_down_prev: false,
             ctrl_used_combo: false,
             search: SearchState::default(),
@@ -903,6 +915,9 @@ impl App {
         let wake = ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.convert_rx = Some(rx);
+        self.convert_target_label = fmt.to_ascii_uppercase();
+        self.convert_started_at = Some(Instant::now());
+        self.convert_done_until = None;
         self.set_status(
             format!("Converting {} file(s) → .{}…", files.len(), fmt.to_ascii_uppercase()),
             false,
@@ -922,24 +937,57 @@ impl App {
             match rx.try_recv() {
                 Ok(results) => {
                     dirty = true;
+                    self.convert_started_at = None;
                     let ok = results.iter().filter(|r| r.ok).count();
                     let err = results.len() - ok;
-                    self.reload_active();
-                    if err == 0 {
-                        self.set_status(format!("Converted {ok} file(s)!"), false);
+                    let first_out = results
+                        .iter()
+                        .find(|r| r.ok)
+                        .and_then(|r| r.output.clone());
+                    let msg = if err == 0 {
+                        format!("Converted {ok} file(s)!")
                     } else {
                         let first_err = results
                             .iter()
                             .find(|r| !r.ok)
                             .map(|r| r.message.as_str())
                             .unwrap_or("conversion failed");
-                        self.set_status(format!("{ok} ok, {err} failed: {first_err}"), true);
+                        format!("{ok} ok, {err} failed: {first_err}")
+                    };
+                    self.convert_done_until = Some((
+                        Instant::now() + std::time::Duration::from_millis(1100),
+                        err == 0,
+                        msg.clone(),
+                    ));
+                    self.set_status(msg, err != 0);
+
+                    // Reload/navigate to the converted file's folder and auto-select it.
+                    if let Some(out_path) = first_out {
+                        let parent = out_path.parent().map(|p| p.to_path_buf());
+                        self.pending_select_path = Some(out_path);
+                        let same_dir = parent
+                            .as_deref()
+                            .map(|p| p == self.active_tab().path.as_path())
+                            .unwrap_or(true);
+                        if same_dir {
+                            self.reload_active();
+                        } else if let Some(p) = parent {
+                            if p.is_dir() {
+                                self.navigate_active(p);
+                            } else {
+                                self.reload_active();
+                            }
+                        }
+                    } else {
+                        self.reload_active();
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.convert_rx = Some(rx);
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.convert_started_at = None;
+                }
             }
         }
         while let Some(msg) = self.worker.try_recv() {
@@ -953,6 +1001,7 @@ impl App {
                     entries,
                     elapsed_ms,
                 } => {
+                    let mut selected_pending = false;
                     if let Some(t) = self.panes[pane].tabs.get_mut(tab) {
                         if t.last_gen != generation || t.path != path {
                             continue;
@@ -964,12 +1013,27 @@ impl App {
                                 t.entries = list;
                                 t.error = None;
                                 t.recompute_filter();
+                                if pane == self.active_pane && tab == self.panes[pane].active_tab {
+                                    if let Some(ref target) = self.pending_select_path {
+                                        if let Some(row) = t
+                                            .visible_indices
+                                            .iter()
+                                            .position(|&i| t.entries[i].path == *target)
+                                        {
+                                            t.selected = row;
+                                            selected_pending = true;
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 t.entries.clear();
                                 t.visible_indices.clear();
                                 t.error = Some(e);
                             }
+                        }
+                        if selected_pending {
+                            self.pending_select_path = None;
                         }
                         if pane == self.active_pane && tab == self.panes[pane].active_tab {
                             self.request_preview_if_enabled();
