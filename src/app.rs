@@ -708,7 +708,7 @@ impl App {
         self.preview.pdf_loading = true;
         self.preview.pdf_error = None;
         self.preview.pdf_last_path = Some(path.clone());
-        let generation = self.worker.request_pdf_page(path, page_index, 640);
+        let generation = self.worker.request_pdf_page(path, page_index, 760);
         self.preview.pdf_last_gen = generation;
     }
 
@@ -724,7 +724,7 @@ impl App {
                 .map(|s| {
                     matches!(
                         s.to_ascii_lowercase().as_str(),
-                        "pdf" | "pptx" | "ppt" | "xlsx" | "xlsm" | "xls" | "docx" | "doc"
+                        "pdf" | "pptx" | "ppt" | "xls" | "docx" | "doc"
                     )
                 })
                 .unwrap_or(false);

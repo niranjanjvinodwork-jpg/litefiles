@@ -1659,43 +1659,10 @@ fn render_preview(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         }
-        PreviewKind::Table { label, headers, rows, truncated, thumb } => {
+        PreviewKind::Table { label, headers, rows, sheets, truncated, thumb: _ } => {
             ui.label(RichText::new(label).size(11.5).strong().color(DOC_GREEN));
             ui.add_space(4.0);
-            if let Some((tw, th, rgba)) = thumb {
-                draw_cached_preview_image(
-                    ui,
-                    &mut app.preview.texture,
-                    &data_path,
-                    *tw,
-                    *th,
-                    rgba,
-                    &mut app.quicklook_open,
-                );
-                ui.add_space(6.0);
-                ui.separator();
-            }
-            ScrollArea::both().id_salt("table_preview_scroll").show(ui, |ui| {
-                egui::Grid::new("preview_table_grid")
-                    .striped(true)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        for h in headers {
-                            ui.label(RichText::new(h).size(11.5).strong().color(ACCENT));
-                        }
-                        ui.end_row();
-                        for row in rows {
-                            for cell in row {
-                                ui.label(RichText::new(cell).size(11.0).color(TEXT_PRIMARY));
-                            }
-                            ui.end_row();
-                        }
-                    });
-                if *truncated {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Showing first rows… (Open in app for full sheet)").size(11.0).color(TEXT_MUTED));
-                }
-            });
+            render_excel_grid(ui, "directlook_excel", headers, rows, sheets, *truncated, 6, 16, 220.0);
         }
         PreviewKind::Error(err) => {
             ui.colored_label(ERR_RED, err);
@@ -1978,8 +1945,8 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
     let vp_id = egui::ViewportId::from_hash_of("litefiles_quicklook");
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([840.0, 620.0])
-        .with_min_inner_size([480.0, 360.0])
+        .with_inner_size([900.0, 620.0])
+        .with_min_inner_size([520.0, 380.0])
         .with_icon(crate::icon::app_icon());
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
@@ -2269,42 +2236,10 @@ fn render_quicklook_modal(app: &mut App, ctx: &egui::Context) {
                                         ui.label(RichText::new(line).size(13.0).color(color));
                                     }
                                 }
-                                PreviewKind::Table { label, headers, rows, truncated, thumb } => {
-                                    ui.label(RichText::new(label).size(13.0).strong().color(DOC_GREEN));
+                                PreviewKind::Table { label, headers, rows, sheets, truncated, thumb: _ } => {
+                                    ui.label(RichText::new(label).size(12.5).strong().color(DOC_GREEN));
                                     ui.add_space(6.0);
-                                    if let Some((tw, th, rgba)) = thumb {
-                                        let needs_upload = app.preview.texture.as_ref().map(|(p, _)| p != &data_path).unwrap_or(true);
-                                        if needs_upload {
-                                            let img = egui::ColorImage::from_rgba_unmultiplied([*tw, *th], rgba);
-                                            let tex = vp_ctx.load_texture("preview_img_vp", img, egui::TextureOptions::LINEAR);
-                                            app.preview.texture = Some((data_path.clone(), tex));
-                                        }
-                                        if let Some((_, tex)) = &app.preview.texture {
-                                            let scale = ((win_w - 40.0) / *tw as f32).min(180.0 / *th as f32).min(1.2).max(0.2);
-                                            ui.image((tex.id(), Vec2::new(*tw as f32 * scale, *th as f32 * scale)));
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.separator();
-                                    }
-                                    egui::Grid::new("quicklook_table_grid")
-                                        .striped(true)
-                                        .spacing([14.0, 5.0])
-                                        .show(ui, |ui| {
-                                            for h in headers {
-                                                ui.label(RichText::new(h).size(12.5).strong().color(ACCENT));
-                                            }
-                                            ui.end_row();
-                                            for row in rows {
-                                                for cell in row {
-                                                    ui.label(RichText::new(cell).size(12.0).color(TEXT_PRIMARY));
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                    if *truncated {
-                                        ui.add_space(6.0);
-                                        ui.label(RichText::new("Showing first rows… (Open in app for full sheet)").size(11.5).color(TEXT_MUTED));
-                                    }
+                                    render_excel_grid(ui, "quicklook_excel", headers, rows, sheets, *truncated, 11, 28, (body_h - 32.0).max(260.0));
                                 }
                                 PreviewKind::Error(e) => {
                                     ui.colored_label(ERR_RED, e);
@@ -2484,6 +2419,190 @@ fn render_drag_overlay(app: &App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.label(RichText::new(label).size(12.0).color(Color32::WHITE).strong());
                 });
+        });
+}
+
+/// Authentic light Excel-style spreadsheet grid matching Screenshot 2:
+/// white cells, crisp gray gridlines, A..Z column headers, 1..N row numbers, bottom sheet tabs.
+#[allow(clippy::too_many_arguments)]
+fn render_excel_grid(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    _headers: &[String],
+    rows: &[Vec<String>],
+    sheets: &[String],
+    truncated: bool,
+    min_cols: usize,
+    min_rows: usize,
+    max_height: f32,
+) {
+    let data_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let col_count = data_cols.max(min_cols).min(26);
+    let row_count = rows.len().max(min_rows);
+
+    let gutter_w = 34.0;
+    let col_w = 88.0;
+    let row_h = 21.0;
+
+    let bg_cell = Color32::WHITE;
+    let bg_hdr = Color32::from_rgb(240, 242, 245);
+    let bg_bar = Color32::from_rgb(233, 236, 239);
+    let grid_line = Color32::from_rgb(208, 215, 222);
+    let text_dark = Color32::from_rgb(31, 35, 40);
+    let text_hdr = Color32::from_rgb(55, 65, 81);
+    let excel_green = Color32::from_rgb(16, 124, 65);
+
+    Frame::new()
+        .fill(bg_cell)
+        .stroke(Stroke::new(1.0_f32, grid_line))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            let total_w = gutter_w + (col_count as f32) * col_w;
+            let total_h = (row_count as f32 + 1.0) * row_h;
+
+            ScrollArea::both()
+                .id_salt((id_salt, "excel_scroll"))
+                .max_height((max_height - 28.0).max(160.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (rect, _resp) = ui.allocate_exact_size(
+                        Vec2::new(total_w, total_h),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    let stroke = Stroke::new(1.0_f32, grid_line);
+                    let hdr_font = FontId::proportional(11.5);
+                    let cell_font = FontId::proportional(11.5);
+
+                    // Header row background & row-number gutter background
+                    let top_bar = Rect::from_min_size(rect.min, Vec2::new(total_w, row_h));
+                    let left_bar = Rect::from_min_size(rect.min, Vec2::new(gutter_w, total_h));
+                    painter.rect_filled(top_bar, CornerRadius::ZERO, bg_hdr);
+                    painter.rect_filled(left_bar, CornerRadius::ZERO, bg_hdr);
+
+                    // Column headers: A, B, C, ...
+                    for c in 0..col_count {
+                        let x = rect.left() + gutter_w + (c as f32) * col_w;
+                        let col_label = crate::win_shell::excel_col_name(c);
+                        painter.text(
+                            Pos2::new(x + col_w * 0.5, rect.top() + row_h * 0.5),
+                            Align2::CENTER_CENTER,
+                            col_label,
+                            hdr_font.clone(),
+                            text_hdr,
+                        );
+                        painter.line_segment(
+                            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                            stroke,
+                        );
+                    }
+                    // Right border
+                    painter.line_segment(
+                        [Pos2::new(rect.right(), rect.top()), Pos2::new(rect.right(), rect.bottom())],
+                        stroke,
+                    );
+
+                    // Horizontal gridlines, row numbers, and cell values
+                    for r in 0..row_count {
+                        let y = rect.top() + ((r + 1) as f32) * row_h;
+                        painter.line_segment(
+                            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                            stroke,
+                        );
+                        painter.text(
+                            Pos2::new(rect.left() + gutter_w * 0.5, y + row_h * 0.5),
+                            Align2::CENTER_CENTER,
+                            (r + 1).to_string(),
+                            FontId::proportional(10.5),
+                            text_hdr,
+                        );
+                        if let Some(row_vals) = rows.get(r) {
+                            for c in 0..col_count {
+                                if let Some(val) = row_vals.get(c) {
+                                    if val.is_empty() {
+                                        continue;
+                                    }
+                                    let x = rect.left() + gutter_w + (c as f32) * col_w;
+                                    let cell_clip = Rect::from_min_size(
+                                        Pos2::new(x + 2.0, y),
+                                        Vec2::new(col_w - 4.0, row_h),
+                                    );
+                                    let is_num = val.parse::<f64>().is_ok();
+                                    let (pos, align) = if is_num {
+                                        (Pos2::new(x + col_w - 5.0, y + row_h * 0.5), Align2::RIGHT_CENTER)
+                                    } else {
+                                        (Pos2::new(x + 5.0, y + row_h * 0.5), Align2::LEFT_CENTER)
+                                    };
+                                    painter.with_clip_rect(cell_clip).text(
+                                        pos,
+                                        align,
+                                        val,
+                                        cell_font.clone(),
+                                        text_dark,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Bottom border of header and final row
+                    painter.line_segment(
+                        [Pos2::new(rect.left(), rect.top() + row_h), Pos2::new(rect.right(), rect.top() + row_h)],
+                        Stroke::new(1.2_f32, Color32::from_rgb(180, 188, 196)),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
+                        stroke,
+                    );
+                });
+
+            // Bottom Excel-style sheet tab bar (Sheet1, Sheet2, ...)
+            let (bar_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 24.0),
+                Sense::hover(),
+            );
+            ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, bg_bar);
+            ui.painter().line_segment(
+                [bar_rect.left_top(), bar_rect.right_top()],
+                Stroke::new(1.0_f32, grid_line),
+            );
+            let mut tx = bar_rect.left() + 8.0;
+            let tab_names: Vec<&str> = if sheets.is_empty() {
+                vec!["Sheet1"]
+            } else {
+                sheets.iter().map(|s| s.as_str()).collect()
+            };
+            for (idx, name) in tab_names.iter().enumerate() {
+                let tw = ((name.chars().count() as f32) * 7.2 + 18.0).max(56.0);
+                let tab_rect = Rect::from_min_size(Pos2::new(tx, bar_rect.top()), Vec2::new(tw, bar_rect.height()));
+                if idx == 0 {
+                    ui.painter().rect_filled(tab_rect, CornerRadius::ZERO, Color32::WHITE);
+                    ui.painter().line_segment(
+                        [Pos2::new(tab_rect.left() + 4.0, tab_rect.bottom() - 1.5), Pos2::new(tab_rect.right() - 4.0, tab_rect.bottom() - 1.5)],
+                        Stroke::new(2.5_f32, excel_green),
+                    );
+                }
+                ui.painter().text(
+                    tab_rect.center(),
+                    Align2::CENTER_CENTER,
+                    *name,
+                    FontId::proportional(11.0),
+                    if idx == 0 { excel_green } else { text_hdr },
+                );
+                tx += tw + 2.0;
+                if tx + 40.0 > bar_rect.right() {
+                    break;
+                }
+            }
+            if truncated {
+                ui.painter().text(
+                    Pos2::new(bar_rect.right() - 8.0, bar_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "Showing first 80 rows",
+                    FontId::proportional(10.0),
+                    text_hdr,
+                );
+            }
         });
 }
 

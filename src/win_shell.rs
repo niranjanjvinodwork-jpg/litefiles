@@ -992,8 +992,12 @@ while ($true) {
                     .next()
                     .and_then(|l| l.strip_prefix("SHEETS=").map(|s| s.to_string()))
                     .unwrap_or_else(|| "Sheet1".to_string());
-                let sheet_names: Vec<&str> = sheets_line.split('\t').collect();
-                let first_sheet = sheet_names.first().copied().unwrap_or("Sheet1");
+                let sheet_names: Vec<String> = sheets_line
+                    .split('\t')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                let first_sheet = sheet_names.first().map(|s| s.as_str()).unwrap_or("Sheet1");
                 let label = if sheet_names.len() > 1 {
                     format!(
                         "Excel • {first_sheet} (+{} more sheet{})",
@@ -1003,7 +1007,7 @@ while ($true) {
                 } else {
                     format!("Excel Spreadsheet • {first_sheet}")
                 };
-                let mut rows: Vec<Vec<String>> = iter
+                let rows: Vec<Vec<String>> = iter
                     .map(|l| l.split('\t').map(|c| c.to_string()).collect())
                     .collect();
                 if rows.is_empty() {
@@ -1013,11 +1017,17 @@ while ($true) {
                         thumb: Some(t),
                     });
                 }
-                let headers = rows.remove(0);
+                let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+                let headers = (0..col_count).map(super::excel_col_name).collect();
                 Some(super::OfficeContent::Table {
                     label,
                     headers,
                     rows,
+                    sheets: if sheet_names.is_empty() {
+                        vec!["Sheet1".to_string()]
+                    } else {
+                        sheet_names
+                    },
                     thumb: embedded_thumb,
                 })
             }
@@ -1042,6 +1052,19 @@ while ($true) {
     }
 }
 
+pub fn excel_col_name(mut idx: usize) -> String {
+    let mut name = String::new();
+    loop {
+        let rem = (idx % 26) as u8;
+        name.insert(0, (b'A' + rem) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    name
+}
+
 #[allow(dead_code)]
 pub enum OfficeContent {
     Document {
@@ -1053,6 +1076,7 @@ pub enum OfficeContent {
         label: String,
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+        sheets: Vec<String>,
         thumb: Option<(usize, usize, Vec<u8>)>,
     },
 }

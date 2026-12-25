@@ -101,6 +101,7 @@ pub enum PreviewKind {
         label: String,
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+        sheets: Vec<String>,
         truncated: bool,
         thumb: Option<(usize, usize, Vec<u8>)>,
     },
@@ -720,6 +721,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                     },
                     headers,
                     rows,
+                    sheets: vec![if ext == "tsv" { "Sheet1".to_string() } else { "CSV".to_string() }],
                     truncated,
                     thumb: None,
                 },
@@ -753,6 +755,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                     label,
                     headers,
                     rows,
+                    sheets,
                     thumb: embedded,
                 } => {
                     let truncated = rows.len() >= 79;
@@ -760,6 +763,7 @@ fn read_preview(path: &Path, max_bytes: usize) -> PreviewData {
                         label,
                         headers,
                         rows,
+                        sheets,
                         truncated,
                         thumb: shell_thumb.or(embedded),
                     }
